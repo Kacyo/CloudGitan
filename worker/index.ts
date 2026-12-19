@@ -85,7 +85,7 @@ class ApiError extends Error {
 const API_ROOT = 'https://api.github.com'
 const ACCOUNT_PATH = (id: number) => `accounts/${id}.json`
 const BOOTSTRAP_PATH = 'system/bootstrap.json'
-const MAX_UPLOAD_FALLBACK = 10 * 1024 * 1024
+const MAX_UPLOAD_FALLBACK = 100 * 1024 * 1024
 const DEFAULT_REPOSITORY_LIMIT_GB = 50
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
 const textEncoder = new TextEncoder()
@@ -211,17 +211,25 @@ async function githubRequest(token: string, path: string, init: RequestInit = {}
   headers.set('Accept', headers.get('Accept') ?? 'application/vnd.github+json')
   headers.set('X-GitHub-Api-Version', '2022-11-28')
   headers.set('User-Agent', 'CloudGitan')
-  const response = await fetch(`${API_ROOT}${path}`, { ...init, headers })
-  if (response.ok) return response
-  const raw = await response.text()
-  let message = `GitHub API 请求失败（${response.status}）`
-  try {
-    const result = JSON.parse(raw) as { message?: string }
-    if (result.message) message = result.message
-  } catch {
-    // Keep the status-based message for non-JSON GitHub responses.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await fetch(`${API_ROOT}${path}`, { ...init, headers })
+    if (response.ok) return response
+    const raw = await response.text()
+    if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)))
+      continue
+    }
+    let message = `GitHub API 请求失败（${response.status}）`
+    try {
+      const result = JSON.parse(raw) as { message?: string }
+      if (result.message) message = result.message
+    } catch {
+      // Keep the status-based message for non-JSON GitHub responses.
+    }
+    console.error('GitHub API request failed', response.status, path, raw.slice(0, 500))
+    throw new ApiError(response.status === 401 ? 401 : response.status === 404 ? 404 : 502, message)
   }
-  throw new ApiError(response.status === 401 ? 401 : response.status === 404 ? 404 : 502, message)
+  throw new ApiError(502, 'GitHub API 请求失败，请稍后重试。')
 }
 
 function controlUrl(env: Env, path: string, branch = env.GITHUB_CONTROL_BRANCH): string {

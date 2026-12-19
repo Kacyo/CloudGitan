@@ -93,6 +93,8 @@ const ui = {
   muted: 'text-sm text-slate-500',
 }
 
+const MAX_FILE_UPLOAD_BYTES = 100 * 1024 * 1024
+
 function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
   const units = ['KB', 'MB', 'GB', 'TB']
@@ -240,6 +242,20 @@ function App() {
     try {
       for (const [index, file] of selected.entries()) {
         const taskId = tasks[index].id
+        if (file.size === 0) {
+          failed += 1
+          setUploadTasks((current) => current.map((task) => task.id === taskId
+            ? { ...task, status: 'failed', error: '不能上传空文件。' }
+            : task))
+          continue
+        }
+        if (file.size > MAX_FILE_UPLOAD_BYTES) {
+          failed += 1
+          setUploadTasks((current) => current.map((task) => task.id === taskId
+            ? { ...task, status: 'failed', error: '单文件上限为 100 MiB。超过 100 MiB 请使用 Git LFS。' }
+            : task))
+          continue
+        }
         setUploadTasks((current) => current.map((task) => task.id === taskId ? { ...task, status: 'uploading' } : task))
         try {
           await uploadFile(file, folder, undefined, (progress) => {
@@ -505,7 +521,7 @@ function App() {
         <Button variant="primary" className="upload-button" type="button" isDisabled={pending || repositories.length === 0} onPress={() => fileInput.current?.click()}>
           <Upload size={17} /><span>上传文件</span><Plus size={16} className="upload-plus" />
         </Button>
-        <input ref={fileInput} className="sr-only" type="file" multiple onChange={handleUpload} />
+        <input ref={fileInput} className="sr-only" type="file" multiple title="每个文件最大 100 MiB" onChange={handleUpload} />
 
         <div className="nav-section-label text-xs font-semibold uppercase tracking-wide text-slate-400">工作空间</div>
         <nav className="main-nav" aria-label="主导航">

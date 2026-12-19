@@ -116,6 +116,8 @@ export function uploadFile(
     xhr.addEventListener('load', () => {
       if (xhr.status < 200 || xhr.status >= 300) {
         let message = `请求失败（${xhr.status}）`
+        if (xhr.status === 503) message = 'GitHub 保存服务暂时不可用，请稍后重试。'
+        if (xhr.status === 413) message = '文件超过上传大小限制，请选择更小的文件。'
         try {
           const response = JSON.parse(xhr.responseText) as { error?: string }
           message = response.error ?? message
