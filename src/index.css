@@ -1,8 +1,8 @@
 @import "tailwindcss";
-@import "@keenthemes/ktui/dist/styles.css";
+@import "@heroui/styles";
 
 :root {
-  font-family: "DM Sans", "Segoe UI", sans-serif;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;

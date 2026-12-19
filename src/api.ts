@@ -93,13 +93,50 @@ export function removeRepository(id: string): Promise<{ repositories: StorageRep
   return request(`/api/repos/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
-export async function uploadFile(file: File, folder: string, repositoryId?: string): Promise<DriveFile> {
+export function uploadFile(
+  file: File,
+  folder: string,
+  repositoryId?: string,
+  onProgress?: (progress: number) => void,
+): Promise<DriveFile> {
   const body = new FormData()
   body.set('file', file)
   body.set('folder', folder)
   if (repositoryId) body.set('repositoryId', repositoryId)
-  const result = await request<{ file: DriveFile }>('/api/files', { method: 'POST', body })
-  return result.file
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/files')
+    xhr.withCredentials = true
+    xhr.setRequestHeader('X-CloudGitan-Request', '1')
+    xhr.upload.addEventListener('progress', (event) => {
+      if (event.lengthComputable) onProgress?.(event.loaded / event.total)
+    })
+    xhr.upload.addEventListener('load', () => onProgress?.(1))
+    xhr.addEventListener('load', () => {
+      if (xhr.status < 200 || xhr.status >= 300) {
+        let message = `请求失败（${xhr.status}）`
+        try {
+          const response = JSON.parse(xhr.responseText) as { error?: string }
+          message = response.error ?? message
+        } catch {
+          // Keep the HTTP status message when the server response isn't JSON.
+        }
+        reject(new ApiError(message, xhr.status))
+        return
+      }
+
+      try {
+        const response = JSON.parse(xhr.responseText) as { file: DriveFile }
+        resolve(response.file)
+      } catch {
+        reject(new Error('服务器返回了无法识别的上传结果。'))
+      }
+    })
+    xhr.addEventListener('error', () => reject(new Error('网络连接失败，文件未能上传。')))
+    xhr.addEventListener('abort', () => reject(new Error('文件上传已取消。')))
+    xhr.send(body)
+  })
 }
 
 export function createFolder(name: string): Promise<{ folders: string[] }> {

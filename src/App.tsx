@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
-import { KTTooltip } from '@keenthemes/ktui/components/tooltip'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FocusEvent, type FormEvent } from 'react'
+import { Button, Card, Dropdown, Input, Label, ListBox, Modal, ProgressBar, Select } from '@heroui/react'
 import {
   Archive,
   ArrowDown,
@@ -8,6 +8,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
+  CircleCheck,
+  CircleX,
+  Clock3,
   Cloud,
   Copy,
   Download,
@@ -20,6 +24,8 @@ import {
   GitBranch,
   HardDrive,
   LayoutGrid,
+  ListTodo,
+  LoaderCircle,
   ListFilter,
   LogOut,
   MoreHorizontal,
@@ -63,12 +69,29 @@ import {
 import './App.css'
 
 type FileKind = 'document' | 'spreadsheet' | 'image' | 'archive'
+type UploadTaskStatus = 'queued' | 'uploading' | 'saving' | 'completed' | 'failed'
+
+interface UploadTask {
+  id: number
+  name: string
+  size: number
+  progress: number
+  status: UploadTaskStatus
+  error?: string
+}
 
 const navigation = [
   { label: '全部文件', icon: LayoutGrid },
   { label: '最近使用', icon: Archive },
   { label: '已加星标', icon: Star },
 ]
+
+const ui = {
+  iconButton: 'h-9 w-9 p-0',
+  badge: 'inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-1 text-xs font-medium text-slate-600',
+  input: 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900',
+  muted: 'text-sm text-slate-500',
+}
 
 function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
@@ -126,7 +149,6 @@ function App() {
   const [repoOwner, setRepoOwner] = useState('')
   const [repoCapacity, setRepoCapacity] = useState(50)
   const [folderName, setFolderName] = useState('')
-  const [openFileMenu, setOpenFileMenu] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
   const [users, setUsers] = useState<AdminUser[]>([])
   const [sortByName, setSortByName] = useState(false)
@@ -134,12 +156,14 @@ function App() {
   const [shares, setShares] = useState<ShareLink[]>([])
   const [shareUrl, setShareUrl] = useState('')
   const [shareExpiryDays, setShareExpiryDays] = useState<number | null>(7)
+  const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([])
+  const [uploadTasksCollapsed, setUploadTasksCollapsed] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
+  const uploadTaskId = useRef(0)
 
   const displayName = user?.name || user?.login || 'GitHub 用户'
   const avatarInitial = (user?.login?.[0] ?? 'G').toUpperCase()
-  const usedGb = usedBytes / 1024 ** 3
   const capacityGb = capacityBytes / 1024 ** 3
   const remainingGb = remainingBytes / 1024 ** 3
   const needsRepository = repositories.length > 0 && remainingBytes <= 5 * 1024 ** 3
@@ -200,18 +224,50 @@ function App() {
   const handleUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? [])
     if (!selected.length) return
+    const tasks = selected.map((file) => ({
+      id: ++uploadTaskId.current,
+      name: file.name,
+      size: file.size,
+      progress: 0,
+      status: 'queued' as const,
+    }))
+    const folder = activeFolder === '全部文件' || navigation.some((item) => item.label === activeFolder) ? '我的文件' : activeFolder
+    setUploadTasks((current) => [...tasks, ...current])
+    setUploadTasksCollapsed(false)
     setPending(true)
     let uploaded = 0
+    let failed = 0
     try {
-      for (const file of selected) {
-        await uploadFile(file, activeFolder === '全部文件' || navigation.some((item) => item.label === activeFolder) ? '我的文件' : activeFolder)
-        uploaded += 1
+      for (const [index, file] of selected.entries()) {
+        const taskId = tasks[index].id
+        setUploadTasks((current) => current.map((task) => task.id === taskId ? { ...task, status: 'uploading' } : task))
+        try {
+          await uploadFile(file, folder, undefined, (progress) => {
+            setUploadTasks((current) => current.map((task) => task.id === taskId
+              ? { ...task, progress: Math.min(95, Math.floor(progress * 95)), status: progress >= 1 ? 'saving' : 'uploading' }
+              : task))
+          })
+          uploaded += 1
+          setUploadTasks((current) => current.map((task) => task.id === taskId
+            ? { ...task, progress: 100, status: 'completed', error: undefined }
+            : task))
+        } catch (error) {
+          failed += 1
+          setUploadTasks((current) => current.map((task) => task.id === taskId
+            ? { ...task, status: 'failed', error: error instanceof Error ? error.message : '上传失败，请稍后重试。' }
+            : task))
+        }
       }
-      await refreshDrive()
-      notify(`已将 ${uploaded} 个文件上传到 GitHub`)
-    } catch (error) {
-      notify(error instanceof Error ? error.message : '上传失败，请稍后重试。')
-      if (uploaded > 0) await refreshDrive()
+      if (uploaded > 0) {
+        try {
+          await refreshDrive()
+        } catch (error) {
+          notify(error instanceof Error ? `上传完成，但刷新文件列表失败：${error.message}` : '上传完成，但刷新文件列表失败。')
+          return
+        }
+      }
+      if (failed > 0) notify(`上传完成：${uploaded} 个成功，${failed} 个失败`)
+      else notify(`已将 ${uploaded} 个文件上传到 GitHub`)
     } finally {
       setPending(false)
       event.target.value = ''
@@ -262,7 +318,6 @@ function App() {
 
   const runFileAction = async (action: () => Promise<unknown>, message: string) => {
     setPending(true)
-    setOpenFileMenu(null)
     try {
       await action()
       await refreshDrive()
@@ -401,10 +456,6 @@ function App() {
   }
 
   useEffect(() => {
-    if (authStatus === 'ready') KTTooltip.init()
-  }, [authStatus])
-
-  useEffect(() => {
     const handleSearchShortcut = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
@@ -416,326 +467,422 @@ function App() {
   }, [])
 
   if (authStatus === 'loading') {
-    return <div className="auth-screen"><div className="auth-card"><span className="brand-mark"><Cloud size={21} /></span><h1>正在连接 CloudGitan</h1><p>正在读取你的加密账户与文件索引…</p></div></div>
+    return <div className="auth-screen bg-slate-50"><Card className="auth-card p-8"><span className="brand-mark grid h-8 w-8 place-items-center rounded-lg bg-slate-900 text-white"><Cloud size={21} /></span><h1 className="mt-4 text-xl font-semibold text-slate-900">正在连接 CloudGitan</h1><p className={`${ui.muted} mt-2`}>正在读取你的加密账户与文件索引…</p></Card></div>
   }
 
   if (authStatus === 'signed-out' || authStatus === 'error') {
     return (
-      <div className="auth-screen">
-        <div className="auth-card">
-          <span className="brand-mark auth-brand"><Cloud size={21} /></span>
-          <div className="brand-line">cloud<span>gitan</span><small>BETA</small></div>
-          <h1>{authStatus === 'signed-out' ? '你的文件，由你掌控' : '无法连接 CloudGitan'}</h1>
-          <p>{authStatus === 'signed-out' ? '使用 GitHub 安全登录。你的第一个账户将成为管理员，之后的账户默认为成员。' : pageError}</p>
-          {authStatus === 'error' && <button className="auth-retry" type="button" onClick={() => { setAuthStatus('loading'); refreshDrive().catch((error: unknown) => { setPageError(error instanceof Error ? error.message : '服务连接失败。'); setAuthStatus('error') }) }}>重试连接</button>}
-          <a className="button button-primary auth-login" href="/api/auth/login"><GitBranch size={18} />使用 GitHub 登录</a>
-          <div className="auth-security"><ShieldCheck size={15} />授权仅由 Cloudflare Worker 安全处理</div>
-        </div>
-        <span className="auth-footer">CloudGitan · Cloudflare Workers + GitHub 私有仓库</span>
+      <div className="auth-screen bg-slate-50">
+        <Card className="auth-card p-8">
+          <span className="brand-mark auth-brand grid h-8 w-8 place-items-center rounded-lg bg-slate-900 text-white"><Cloud size={21} /></span>
+          <div className="brand-line text-xl font-semibold text-slate-900">cloud<span className="text-blue-600">gitan</span><small className="ml-2 rounded-full bg-blue-50 px-2 py-1 text-[10px] font-semibold tracking-wide text-blue-700">BETA</small></div>
+          <h1 className="mt-5 text-2xl font-semibold text-slate-900">{authStatus === 'signed-out' ? '你的文件，由你掌控' : '无法连接 CloudGitan'}</h1>
+          <p className={`${ui.muted} mt-2`}>{authStatus === 'signed-out' ? '使用 GitHub 安全登录。你的第一个账户将成为管理员，之后的账户默认为成员。' : pageError}</p>
+          {authStatus === 'error' && <Button variant="ghost" className="auth-retry" type="button" onPress={() => { setAuthStatus('loading'); refreshDrive().catch((error: unknown) => { setPageError(error instanceof Error ? error.message : '服务连接失败。'); setAuthStatus('error') }) }}>重试连接</Button>}
+          <a className="auth-login inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-slate-700" href="/api/auth/login"><GitBranch size={18} />使用 GitHub 登录</a>
+          <div className="auth-security text-xs text-slate-500"><ShieldCheck size={15} />授权仅由 Cloudflare Worker 安全处理</div>
+        </Card>
+        <span className="auth-footer text-xs text-slate-500">CloudGitan · Cloudflare Workers + GitHub 私有仓库</span>
       </div>
     )
   }
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
+    <div className="app-shell bg-slate-50 text-slate-700">
+      <aside className="sidebar border-r border-slate-200 bg-white">
         <a className="brand" href="#" aria-label="CloudGitan 首页" onClick={(event) => event.preventDefault()}>
-          <span className="brand-mark"><Cloud size={21} strokeWidth={2.2} /></span>
-          <span>cloud<span className="brand-light">gitan</span></span>
-          <span className="brand-beta">BETA</span>
+          <span className="brand-mark grid h-8 w-8 place-items-center rounded-lg bg-slate-900 text-white"><Cloud size={21} strokeWidth={2.2} /></span>
+          <span className="font-semibold text-slate-900">cloud<span className="text-blue-600">gitan</span></span>
+          <span className="brand-beta rounded-full bg-blue-50 px-2 py-1 text-[10px] font-semibold tracking-wide text-blue-700">BETA</span>
         </a>
 
-        <button className="workspace-switch" type="button" onClick={() => setModal('settings')}>
-          {user?.avatarUrl ? <img className="workspace-avatar avatar-image" src={user.avatarUrl} alt="" /> : <span className="workspace-avatar">{avatarInitial}</span>}
-          <span className="workspace-copy"><strong>{displayName}</strong><small>GitHub 个人空间</small></span>
+        <Button variant="outline" className="workspace-switch" type="button" onPress={() => setModal('settings')}>
+          {user?.avatarUrl ? <img className="workspace-avatar rounded-full avatar-image" src={user.avatarUrl} alt="" /> : <span className="workspace-avatar rounded-full bg-slate-100 font-semibold text-slate-600">{avatarInitial}</span>}
+          <span className="workspace-copy text-left"><strong className="text-sm text-slate-800">{displayName}</strong><small className="text-xs text-slate-500">GitHub 个人空间</small></span>
           <ChevronDown size={16} />
-        </button>
+        </Button>
 
-        <button className="upload-button" type="button" disabled={pending || repositories.length === 0} onClick={() => fileInput.current?.click()}>
-          <Upload size={17} /> 上传文件 <Plus size={16} className="upload-plus" />
-        </button>
-        <input ref={fileInput} className="visually-hidden" type="file" multiple onChange={handleUpload} />
+        <Button variant="primary" className="upload-button" type="button" isDisabled={pending || repositories.length === 0} onPress={() => fileInput.current?.click()}>
+          <Upload size={17} /><span>上传文件</span><Plus size={16} className="upload-plus" />
+        </Button>
+        <input ref={fileInput} className="sr-only" type="file" multiple onChange={handleUpload} />
 
-        <div className="nav-section-label">工作空间</div>
+        <div className="nav-section-label text-xs font-semibold uppercase tracking-wide text-slate-400">工作空间</div>
         <nav className="main-nav" aria-label="主导航">
           {navigation.map(({ label, icon: Icon }) => (
-            <button key={label} type="button" className={`nav-item ${activeNav === label ? 'active' : ''}`} onClick={() => selectNavigation(label)}>
+            <Button key={label} type="button" variant={activeNav === label ? 'secondary' : 'ghost'} className="nav-item" onPress={() => selectNavigation(label)}>
               <Icon size={17} strokeWidth={1.8} /> <span>{label}</span>
-              {label === '已加星标' && <span className="nav-count">{files.filter((file) => file.starred).length}</span>}
-            </button>
+              {label === '已加星标' && <span className={`${ui.badge} nav-count`}>{files.filter((file) => file.starred).length}</span>}
+            </Button>
           ))}
         </nav>
 
         <div className="sidebar-divider" />
         <div className="folder-heading">
-          <span className="nav-section-label">我的文件夹</span>
-          <button type="button" aria-label="创建文件夹" onClick={() => setModal('folder')}><Plus size={16} /></button>
+          <span className="nav-section-label text-xs font-semibold uppercase tracking-wide text-slate-400">我的文件夹</span>
+          <Button variant="ghost" isIconOnly className={ui.iconButton} type="button" aria-label="创建文件夹" onPress={() => setModal('folder')}><Plus size={16} /></Button>
         </div>
         <nav className="folder-nav" aria-label="文件夹">
           {folders.map((folder, index) => (
             <div className="folder-nav-row" key={folder}>
-              <button className={`nav-item ${activeFolder === folder ? 'active' : ''}`} type="button" onClick={() => { setActiveFolder(folder); setActiveNav('全部文件') }}>
+              <Button className="nav-item" variant={activeFolder === folder ? 'secondary' : 'ghost'} type="button" onPress={() => { setActiveFolder(folder); setActiveNav('全部文件') }}>
                 <Folder size={16} strokeWidth={1.8} className={`folder-icon folder-${index % 3}`} /><span>{folder}</span>
-              </button>
-              <button className="folder-more" type="button" aria-label={`删除文件夹 ${folder}`} onClick={() => deleteFolderByName(folder)}><MoreHorizontal size={16} /></button>
+              </Button>
+              <Button variant="ghost" isIconOnly className={`${ui.iconButton} folder-more`} type="button" aria-label={`删除文件夹 ${folder}`} onPress={() => deleteFolderByName(folder)}><MoreHorizontal size={16} /></Button>
             </div>
           ))}
         </nav>
 
         <div className="sidebar-bottom">
           <div className="sidebar-storage">
-            <div className="storage-heading"><HardDrive size={16} /><span>存储空间</span><button type="button" aria-label="存储空间详情" onClick={() => notify(`还剩 ${remainingGb.toFixed(1)} GB 可用`)}><ArrowUpRight size={14} /></button></div>
-            <div className="storage-track"><span style={{ width: `${progress}%` }} /></div>
-            <div className="storage-caption"><span>{usedGb.toFixed(1)} GB 已使用</span><span>{capacityGb} GB</span></div>
+            <div className="storage-heading text-sm font-medium text-slate-700"><HardDrive size={16} /><span>存储空间</span><Button variant="ghost" isIconOnly className={ui.iconButton} type="button" aria-label="存储空间详情" onPress={() => notify(`还剩 ${remainingGb.toFixed(1)} GB 可用`)}><ArrowUpRight size={14} /></Button></div>
+            <ProgressBar aria-label="总存储使用情况" className="storage-track" value={progress}><ProgressBar.Track className="h-1.5 overflow-hidden rounded-full bg-slate-100"><ProgressBar.Fill className="rounded-full bg-slate-900 transition-[width]" /></ProgressBar.Track></ProgressBar>
+            <div className="storage-caption text-xs text-slate-500"><span>{formatBytes(usedBytes)} 已使用</span><span>{capacityGb} GB</span></div>
           </div>
-          <button className="nav-item settings-link" type="button" onClick={() => setModal('settings')}><Settings size={17} />设置</button>
+          <Button variant="ghost" className="nav-item settings-link" type="button" onPress={() => setModal('settings')}><Settings size={17} />设置</Button>
           <div className="profile-row">
-            {user?.avatarUrl ? <img className="profile-avatar avatar-image" src={user.avatarUrl} alt="" /> : <span className="profile-avatar">{avatarInitial}</span>}
-            <span className="profile-copy"><strong>{displayName}</strong><small>{user?.role === 'admin' ? '管理员' : '成员'}</small></span>
-            <button type="button" aria-label="退出登录" onClick={signOut}><LogOut size={17} /></button>
+            {user?.avatarUrl ? <img className="profile-avatar rounded-full avatar-image" src={user.avatarUrl} alt="" /> : <span className="profile-avatar rounded-full bg-slate-100 font-semibold text-slate-600">{avatarInitial}</span>}
+            <span className="profile-copy"><strong className="text-sm text-slate-800">{displayName}</strong><small className="text-xs text-slate-500">{user?.role === 'admin' ? '管理员' : '成员'}</small></span>
+            <Button variant="ghost" isIconOnly className={ui.iconButton} type="button" aria-label="退出登录" onPress={signOut}><LogOut size={17} /></Button>
           </div>
         </div>
       </aside>
 
       <main className="main-area">
-        <header className="topbar">
-          <div className="breadcrumb"><span>我的空间</span><ChevronRight size={15} /><strong>{activeFolder}</strong></div>
+        <header className="topbar border-b border-slate-200 bg-white/90 backdrop-blur">
+          <div className="breadcrumb text-sm"><span className="text-slate-500">我的空间</span><ChevronRight size={15} className="text-slate-400" /><strong className="text-slate-800">{activeFolder}</strong></div>
           <div className="topbar-actions">
-            <label className="search-box">
+            <label className="search-box rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-500">
               <Search size={17} />
-              <input ref={searchInput} aria-label="搜索文件" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索文件..." />
-              <kbd>⌘ K</kbd>
+              <Input className="search-input bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400" ref={searchInput} aria-label="搜索文件" value={search} onChange={(event: ChangeEvent<HTMLInputElement>) => setSearch(event.target.value)} placeholder="搜索文件..." />
+              <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-400">⌘ K</kbd>
             </label>
-            <button className="icon-button notification-button" type="button" aria-label="存储通知" onClick={() => needsRepository ? setCapacityAlertDismissed(false) : notify(`还剩 ${remainingGb.toFixed(1)} GB 可用`)}><Bell size={18} />{needsRepository && <i />}</button>
-            <button className="top-avatar avatar-button" type="button" aria-label="账户设置" onClick={() => setModal('settings')}>{user?.avatarUrl ? <img src={user.avatarUrl} alt="" /> : avatarInitial}</button>
+            <Button variant="ghost" isIconOnly className={`${ui.iconButton} icon-button notification-button`} type="button" aria-label="存储通知" onPress={() => needsRepository ? setCapacityAlertDismissed(false) : notify(`还剩 ${remainingGb.toFixed(1)} GB 可用`)}><Bell size={18} />{needsRepository && <i />}</Button>
+            <Button variant="ghost" isIconOnly className="top-avatar avatar-button overflow-hidden rounded-full p-0" type="button" aria-label="账户设置" onPress={() => setModal('settings')}>{user?.avatarUrl ? <img className="h-full w-full object-cover" src={user.avatarUrl} alt="" /> : <span className="grid h-full w-full place-items-center rounded-full bg-slate-100 text-sm font-semibold text-slate-600">{avatarInitial}</span>}</Button>
           </div>
         </header>
 
         <div className="content">
           <section className="welcome-row">
             <div>
-              <div className="eyebrow"><span className="eyebrow-dot" />CloudGitan · {user?.role === 'admin' ? '管理员空间' : '个人空间'}</div>
-              <h1>欢迎回来，{displayName} <span className="wave">✦</span></h1>
-              <p className="welcome-subtitle">文件由你的 GitHub 仓库保存，账户信息加密后保存在控制仓库。</p>
+              <div className="eyebrow text-xs font-medium uppercase tracking-wide text-blue-700"><span className="eyebrow-dot" />CloudGitan · {user?.role === 'admin' ? '管理员空间' : '个人空间'}</div>
+              <h1 className="mt-2 text-2xl font-semibold tracking-tight text-slate-950">欢迎回来，{displayName} <span className="wave text-blue-500">✦</span></h1>
+              <p className="welcome-subtitle mt-1 text-sm text-slate-500">文件由你的 GitHub 仓库保存，账户信息加密后保存在控制仓库。</p>
             </div>
             <div className="welcome-actions">
-              <button className="button button-secondary" type="button" onClick={() => setModal('folder')}><FolderPlus size={17} />新建文件夹</button>
-              <button className="button button-primary" type="button" disabled={pending || repositories.length === 0} onClick={() => fileInput.current?.click()}><Upload size={17} />上传文件</button>
+              <Button variant="secondary" type="button" onPress={() => setModal('folder')}><FolderPlus size={17} />新建文件夹</Button>
+              <Button variant="primary" type="button" isDisabled={pending || repositories.length === 0} onPress={() => fileInput.current?.click()}><Upload size={17} />上传文件</Button>
             </div>
           </section>
 
           {needsRepository && !capacityAlertDismissed && (
-            <section className="capacity-alert" aria-live="polite" data-kt-dismissible="true">
-              <div className="alert-icon" data-kt-tooltip="true" data-kt-tooltip-content="建议保持至少 5 GB 可用空间"><HardDrive size={19} /></div>
+            <section className="capacity-alert rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-900" aria-live="polite">
+              <div className="alert-icon grid place-items-center rounded-lg bg-amber-100 p-2 text-amber-700" title="建议保持至少 5 GB 可用空间"><HardDrive size={19} /></div>
               <div className="alert-copy">
                 <strong>存储空间即将不足</strong>
                 <span>目前还剩 <b>{remainingGb.toFixed(1)} GB</b>。添加一个 GitHub 仓库，继续安心存储你的文件。</span>
               </div>
-              <button type="button" className="alert-action" onClick={() => setModal('repository')}>添加仓库 <ArrowUpRight size={15} /></button>
-              <button type="button" className="alert-close" aria-label="关闭提醒" onClick={() => setCapacityAlertDismissed(true)}><X size={17} /></button>
+              <Button type="button" variant="secondary" className="alert-action" onPress={() => setModal('repository')}>添加仓库 <ArrowUpRight size={15} /></Button>
+              <Button variant="ghost" isIconOnly className={`${ui.iconButton} alert-close`} type="button" aria-label="关闭提醒" onPress={() => setCapacityAlertDismissed(true)}><X size={17} /></Button>
             </section>
           )}
 
           <section className="summary-grid" aria-label="空间概览">
-            <article className="summary-card storage-summary">
-              <div className="summary-top"><span className="summary-icon storage-icon"><HardDrive size={18} /></span><span className="summary-label">总存储空间</span><button type="button" aria-label="连接存储仓库" onClick={() => setModal('repository')}><MoreHorizontal size={18} /></button></div>
-              <div className="summary-value">{formatBytes(usedBytes)} <span>已用</span></div>
-              <div className="summary-foot"><div className="mini-track"><i style={{ width: `${progress}%` }} /></div><span>{formatBytes(capacityBytes)} 软配额</span></div>
-            </article>
-            <article className="summary-card">
-              <div className="summary-top"><span className="summary-icon files-icon"><File size={18} /></span><span className="summary-label">文件总数</span><span className="summary-trend"><ArrowUpRight size={13} /> 12%</span></div>
-              <div className="summary-value">{String(files.length).padStart(3, '0')} <span>个</span></div>
-              <div className="summary-foot"><span>文件元数据与账户信息同步到控制仓库</span></div>
-            </article>
-            <article className="summary-card">
-              <div className="summary-top"><span className="summary-icon repo-icon"><GitBranch size={18} /></span><span className="summary-label">已连接仓库</span><span className="repo-status"><span />运行正常</span></div>
-              <div className="summary-value">{String(repositories.length).padStart(2, '0')} <span>个仓库</span></div>
-              <div className="summary-foot"><span>首位账户为管理员 · {user?.role === 'admin' ? '管理员' : '成员'}</span><ShieldCheck size={14} className="secure-icon" /></div>
-            </article>
+            <Card className="summary-card storage-summary p-4">
+              <div className="summary-top"><span className="summary-icon rounded-lg bg-blue-50 text-blue-700"><HardDrive size={18} /></span><span className="summary-label text-sm font-medium text-slate-500">总存储空间</span><Button variant="ghost" isIconOnly className={ui.iconButton} type="button" aria-label="连接存储仓库" onPress={() => setModal('repository')}><MoreHorizontal size={18} /></Button></div>
+              <div className="summary-value text-2xl font-semibold tracking-tight text-slate-950">{formatBytes(usedBytes)} <span className="text-sm font-normal text-slate-500">已用</span></div>
+              <div className="summary-foot"><ProgressBar aria-label="总存储使用情况" className="mini-track" value={progress}><ProgressBar.Track className="h-1.5 overflow-hidden rounded-full bg-slate-100"><ProgressBar.Fill className="rounded-full bg-blue-600 transition-[width]" /></ProgressBar.Track></ProgressBar><span className="text-xs text-slate-500">{formatBytes(capacityBytes)} 软配额</span></div>
+            </Card>
+            <Card className="summary-card p-4">
+              <div className="summary-top"><span className="summary-icon rounded-lg bg-violet-50 text-violet-700"><File size={18} /></span><span className="summary-label text-sm font-medium text-slate-500">文件总数</span></div>
+              <div className="summary-value text-2xl font-semibold tracking-tight text-slate-950">{String(files.length).padStart(3, '0')} <span className="text-sm font-normal text-slate-500">个</span></div>
+              <div className="summary-foot text-xs text-slate-500"><span>文件元数据与账户信息同步到控制仓库</span></div>
+            </Card>
+            <Card className="summary-card p-4">
+              <div className="summary-top"><span className="summary-icon rounded-lg bg-emerald-50 text-emerald-700"><GitBranch size={18} /></span><span className="summary-label text-sm font-medium text-slate-500">已连接仓库</span><span className="repo-status rounded-full bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-700">运行正常</span></div>
+              <div className="summary-value text-2xl font-semibold tracking-tight text-slate-950">{String(repositories.length).padStart(2, '0')} <span className="text-sm font-normal text-slate-500">个仓库</span></div>
+              <div className="summary-foot text-xs text-slate-500"><span>首位账户为管理员 · {user?.role === 'admin' ? '管理员' : '成员'}</span><ShieldCheck size={14} className="secure-icon" /></div>
+            </Card>
           </section>
 
           <section className="repositories-section">
             <div className="section-heading">
-              <div><h2>存储仓库</h2><p>你的文件分布在这些 GitHub 仓库中</p></div>
-              <button className="text-button" type="button" onClick={() => setModal('repository')}><Plus size={16} />添加仓库</button>
+              <div><h2 className="text-base font-semibold text-slate-900">存储仓库</h2><p className="mt-1 text-sm text-slate-500">你的文件分布在这些 GitHub 仓库中</p></div>
+              <Button variant="ghost" className="text-button" type="button" onPress={() => setModal('repository')}><Plus size={16} />添加仓库</Button>
             </div>
             <div className="repository-grid">
               {repositories.map((repository) => {
                 const repoProgress = repository.capacityBytes ? Math.min((repository.usedBytes / repository.capacityBytes) * 100, 100) : 0
                 return (
-                  <article className="repository-card" key={repository.id}>
+                  <Card className="repository-card p-4" key={repository.id}>
                     <div className="repo-card-top">
-                      <span className={`repo-mark ${repository.private ? 'violet' : 'orange'}`}><GitBranch size={19} /></span>
-                      <button type="button" className="repo-menu" aria-label={`断开 ${repository.name}`} onClick={() => deleteRepositoryById(repository)}><Trash2 size={16} /></button>
+                      <span className="repo-mark rounded-lg bg-slate-100 text-slate-600"><GitBranch size={19} /></span>
+                      <Button type="button" variant="ghost" isIconOnly className={`${ui.iconButton} repo-menu`} aria-label={`断开 ${repository.name}`} onPress={() => deleteRepositoryById(repository)}><Trash2 size={16} /></Button>
                     </div>
-                    <div className="repo-name">{repository.name}</div>
-                    <div className="repo-owner"><span className="repo-owner-dot" />{repository.owner} <span className="repo-visibility">私有</span></div>
-                    <div className="repo-progress-label"><span>已使用 {formatBytes(repository.usedBytes)}</span><span>{formatBytes(repository.capacityBytes)} 软配额</span></div>
-                    <div className="repo-progress"><span className={repoProgress > 70 ? 'near-limit' : ''} style={{ width: `${repoProgress}%` }} /></div>
-                  </article>
+                    <div className="repo-name font-medium text-slate-900">{repository.name}</div>
+                    <div className="repo-owner text-sm text-slate-500">{repository.owner} <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">私有</span></div>
+                    <div className="repo-progress-label text-xs text-slate-500"><span>已使用 {formatBytes(repository.usedBytes)}</span><span>{formatBytes(repository.capacityBytes)} 软配额</span></div>
+                    <ProgressBar aria-label={`${repository.name} 使用量`} className="repo-progress" value={repoProgress} color={repoProgress > 70 ? 'warning' : 'accent'}><ProgressBar.Track className="h-1.5 overflow-hidden rounded-full bg-slate-100"><ProgressBar.Fill className="rounded-full transition-[width]" /></ProgressBar.Track></ProgressBar>
+                  </Card>
                 )
               })}
-              <button className="add-repository-card" type="button" onClick={() => setModal('repository')}>
-                <span className="add-repo-icon"><Plus size={20} /></span>
-                <strong>连接新仓库</strong>
-                <span>扩展你的云端存储空间</span>
-              </button>
+              <Button variant="outline" className="add-repository-card" type="button" onPress={() => setModal('repository')}>
+                <span className="add-repo-icon rounded-full bg-blue-50 text-blue-700"><Plus size={20} /></span>
+                <strong className="text-sm font-medium text-slate-800">连接新仓库</strong>
+                <span className="text-xs text-slate-500">扩展你的云端存储空间</span>
+              </Button>
             </div>
           </section>
 
           <section className="files-section">
             <div className="section-heading files-heading">
-              <div><h2>{activeFolder === '全部文件' ? '最近文件' : activeFolder}</h2><p>{search ? `搜索“${search}”的结果` : '快速访问你最近编辑的文件'}</p></div>
+              <div><h2 className="text-base font-semibold text-slate-900">{activeFolder === '全部文件' ? '最近文件' : activeFolder}</h2><p className="mt-1 text-sm text-slate-500">{search ? `搜索“${search}”的结果` : '快速访问你最近编辑的文件'}</p></div>
               <div className="file-actions">
-                <button className="filter-button" type="button" onClick={() => selectNavigation(activeNav === '已加星标' ? '全部文件' : '已加星标')}><ListFilter size={16} />{activeNav === '已加星标' ? '清除筛选' : '筛选星标'}</button>
-                <button className="sort-button" type="button" onClick={() => setSortByName((current) => !current)}><ArrowDown size={14} />{sortByName ? '按名称' : '最近修改'}</button>
+                <Button variant="outline" className="filter-button" type="button" onPress={() => selectNavigation(activeNav === '已加星标' ? '全部文件' : '已加星标')}><ListFilter size={16} />{activeNav === '已加星标' ? '清除筛选' : '筛选星标'}</Button>
+                <Button variant="outline" className="sort-button" type="button" onPress={() => setSortByName((current) => !current)}><ArrowDown size={14} />{sortByName ? '按名称' : '最近修改'}</Button>
               </div>
             </div>
-            <div className="file-table-wrap">
-              <table className="file-table">
-                <thead><tr><th>名称</th><th>所在文件夹</th><th>存储仓库</th><th>文件大小</th><th>修改时间</th><th aria-label="操作" /></tr></thead>
+            <Card className="file-table-wrap">
+              <table className="file-table text-left text-sm [&_td]:px-4 [&_td]:py-3 [&_th]:px-4 [&_th]:py-3">
+                <thead className="border-b border-slate-200 bg-slate-50 text-xs font-medium uppercase tracking-wide text-slate-500"><tr><th>名称</th><th>所在文件夹</th><th>存储仓库</th><th>文件大小</th><th>修改时间</th><th aria-label="操作" /></tr></thead>
                 <tbody>
                   {visibleFiles.map((file) => (
-                    <tr key={file.id} onClick={() => showFile(file)}>
-                      <td><div className="file-name-cell"><span className={`file-type-icon ${fileKind(file)}`}><FileIcon file={file} /></span><span className="file-name">{file.name}</span>{file.starred && <Star size={13} className="starred-icon" fill="currentColor" />}</div></td>
-                      <td><span className="folder-cell"><Folder size={15} />{file.folder}</span></td>
-                      <td><span className="repo-cell"><GitBranch size={14} />{repositories.find((repo) => repo.id === file.repoId)?.name ?? '已断开'}</span></td>
-                      <td className="size-cell">{formatBytes(file.sizeBytes)}</td>
-                      <td className="modified-cell">{relativeTime(file.modifiedAt)}</td>
+                    <tr className="cursor-pointer border-b border-slate-100 transition hover:bg-slate-50" key={file.id} onClick={(event) => {
+                      if (event.target instanceof Element && event.target.closest('[data-file-menu]')) return
+                      showFile(file)
+                    }}>
+                      <td><div className="file-name-cell"><span className="file-type-icon rounded-lg bg-blue-50 text-blue-700"><FileIcon file={file} /></span><span className="file-name font-medium text-slate-800">{file.name}</span>{file.starred && <Star size={13} className="starred-icon text-amber-500" fill="currentColor" />}</div></td>
+                      <td><span className="folder-cell text-slate-600"><Folder size={15} className="text-slate-400" />{file.folder}</span></td>
+                      <td><span className="repo-cell text-slate-600"><GitBranch size={14} className="text-slate-400" />{repositories.find((repo) => repo.id === file.repoId)?.name ?? '已断开'}</span></td>
+                      <td className="size-cell text-slate-500">{formatBytes(file.sizeBytes)}</td>
+                      <td className="modified-cell text-slate-500">{relativeTime(file.modifiedAt)}</td>
                       <td>
-                        <div className="file-menu-anchor">
-                          <button className="row-menu" type="button" aria-label={`${file.name} 操作`} aria-expanded={openFileMenu === file.id} onClick={(event) => { event.stopPropagation(); setOpenFileMenu(openFileMenu === file.id ? null : file.id) }}><MoreHorizontal size={17} /></button>
-                          {openFileMenu === file.id && (
-                            <div className="file-action-menu" onClick={(event) => event.stopPropagation()}>
-                              <button type="button" onClick={() => showFile(file)}><Download size={14} />下载</button>
-                              <button type="button" onClick={() => openShareDialog(file)}><Share2 size={14} />生成分享链接</button>
-                              <button type="button" onClick={() => runFileAction(() => toggleStar(file.id), file.starred ? '已取消星标' : '已添加星标')}><Star size={14} />{file.starred ? '取消星标' : '添加星标'}</button>
-                              <button type="button" onClick={() => moveDriveFile(file)}><FolderPlus size={14} />移动到文件夹</button>
-                              <button type="button" className="danger-action" onClick={() => deleteDriveFile(file)}><Trash2 size={14} />删除文件</button>
-                            </div>
-                          )}
+                        <div className="file-menu-anchor" data-file-menu>
+                          <Dropdown>
+                            <Button variant="ghost" isIconOnly className={`${ui.iconButton} row-menu`} type="button" aria-label={`${file.name} 操作`}><MoreHorizontal size={17} /></Button>
+                            <Dropdown.Popover>
+                              <Dropdown.Menu aria-label={`${file.name} 文件操作`} onAction={(key) => {
+                                switch (String(key)) {
+                                  case 'download': showFile(file); break
+                                  case 'share': void openShareDialog(file); break
+                                  case 'star': void runFileAction(() => toggleStar(file.id), file.starred ? '已取消星标' : '已添加星标'); break
+                                  case 'move': void moveDriveFile(file); break
+                                  case 'delete': void deleteDriveFile(file); break
+                                }
+                              }}>
+                                <Dropdown.Item id="download" textValue="下载"><Download size={14} /><Label>下载</Label></Dropdown.Item>
+                                <Dropdown.Item id="share" textValue="生成分享链接"><Share2 size={14} /><Label>生成分享链接</Label></Dropdown.Item>
+                                <Dropdown.Item id="star" textValue={file.starred ? '取消星标' : '添加星标'}><Star size={14} /><Label>{file.starred ? '取消星标' : '添加星标'}</Label></Dropdown.Item>
+                                <Dropdown.Item id="move" textValue="移动到文件夹"><FolderPlus size={14} /><Label>移动到文件夹</Label></Dropdown.Item>
+                                <Dropdown.Item id="delete" textValue="删除文件" variant="danger"><Trash2 size={14} /><Label>删除文件</Label></Dropdown.Item>
+                              </Dropdown.Menu>
+                            </Dropdown.Popover>
+                          </Dropdown>
                         </div>
                       </td>
                     </tr>
                   ))}
                   {visibleFiles.length === 0 && (
-                    <tr><td colSpan={6} className="empty-files">
-                      <Search size={20} /><span>{files.length === 0 ? '还没有文件' : '没有找到匹配的文件'}</span>
+                    <tr><td colSpan={6} className="empty-files text-sm text-slate-500">
+                      <Search size={20} className="text-slate-400" /><span>{files.length === 0 ? '还没有文件' : '没有找到匹配的文件'}</span>
                       {files.length === 0
                         ? repositories.length === 0
-                          ? <button type="button" onClick={() => setModal('repository')}>先连接仓库</button>
-                          : <button type="button" onClick={() => fileInput.current?.click()}>上传第一个文件</button>
-                        : <button type="button" onClick={() => setSearch('')}>清除搜索</button>}
+                          ? <Button variant="ghost" type="button" onPress={() => setModal('repository')}>先连接仓库</Button>
+                          : <Button variant="ghost" type="button" onPress={() => fileInput.current?.click()}>上传第一个文件</Button>
+                        : <Button variant="ghost" type="button" onPress={() => setSearch('')}>清除搜索</Button>}
                     </td></tr>
                   )}
                 </tbody>
               </table>
-            </div>
-            <button className="view-all-button" type="button" onClick={() => { setActiveFolder('全部文件'); setActiveNav('全部文件'); setSearch('') }}>查看全部文件 <ChevronRight size={15} /></button>
+            </Card>
+            <Button variant="ghost" className="view-all-button" type="button" onPress={() => { setActiveFolder('全部文件'); setActiveNav('全部文件'); setSearch('') }}>查看全部文件 <ChevronRight size={15} /></Button>
           </section>
 
-          <footer className="page-footer"><span><span className="footer-dot" />所有系统运行正常</span><span>由 Cloudflare 与 GitHub 提供支持 <Cloud size={14} /></span></footer>
+          <footer className="page-footer text-xs text-slate-500"><span><span className="footer-dot" />所有系统运行正常</span><span>由 Cloudflare 与 GitHub 提供支持 <Cloud size={14} /></span></footer>
         </div>
       </main>
 
-      {modal && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null) }}>
-          <section className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
-            <button className="modal-close" type="button" aria-label="关闭" onClick={() => setModal(null)}><X size={18} /></button>
+      <Modal.Backdrop
+        className="fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-sm"
+        isOpen={Boolean(modal)}
+        onOpenChange={(isOpen) => { if (!isOpen) setModal(null) }}
+      >
+        <Modal.Container className="grid place-items-center overflow-y-auto p-4">
+          <Modal.Dialog className="modal relative rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
+            <Modal.CloseTrigger className="absolute right-3 top-3" aria-label="关闭" />
             {modal === 'repository' ? (
               <>
-                <span className="modal-icon github-modal-icon"><GitBranch size={22} /></span>
-                <h2 id="modal-title">连接 GitHub 仓库</h2>
-                <p>添加一个你拥有访问权限的私有仓库，扩展 CloudGitan 的存储空间。</p>
-                <form onSubmit={addRepository}>
-                  <label>仓库所有者<input required value={repoOwner} onChange={(event) => setRepoOwner(event.target.value)} placeholder="例如：octocat" /></label>
-                  <label>仓库名称<input required value={repoName} onChange={(event) => setRepoName(event.target.value)} placeholder="例如：my-cloud-drive" /></label>
-                  <label>CloudGitan 软配额（GB）<input type="number" min="1" max="1000" required value={repoCapacity} onChange={(event) => setRepoCapacity(Number(event.target.value))} /></label>
-                  <div className="modal-note"><ShieldCheck size={15} />仓库需为私有仓库，连接后文件仍由你掌控。</div>
-                  <button className="button button-primary modal-submit" type="submit" disabled={pending}>{pending ? '正在验证仓库…' : <><GitBranch size={16} />连接仓库</>}</button>
-                </form>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><GitBranch size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">连接 GitHub 仓库</Modal.Heading>
+                  <p className={ui.muted}>添加一个你拥有访问权限的私有仓库，扩展 CloudGitan 的存储空间。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <form onSubmit={addRepository}>
+                    <label className="text-sm font-medium text-slate-700">仓库所有者<Input className={ui.input} required value={repoOwner} onChange={(event: ChangeEvent<HTMLInputElement>) => setRepoOwner(event.target.value)} placeholder="例如：octocat" /></label>
+                    <label className="text-sm font-medium text-slate-700">仓库名称<Input className={ui.input} required value={repoName} onChange={(event: ChangeEvent<HTMLInputElement>) => setRepoName(event.target.value)} placeholder="例如：my-cloud-drive" /></label>
+                    <label className="text-sm font-medium text-slate-700">CloudGitan 软配额（GB）<Input className={ui.input} type="number" min="1" max="1000" required value={repoCapacity} onChange={(event: ChangeEvent<HTMLInputElement>) => setRepoCapacity(Number(event.target.value))} /></label>
+                    <div className="modal-note rounded-lg border border-blue-100 bg-blue-50 p-3 text-sm text-blue-900"><ShieldCheck size={15} />仓库需为私有仓库，连接后文件仍由你掌控。</div>
+                    <Button variant="primary" className="modal-submit" type="submit" isDisabled={pending}>{pending ? '正在验证仓库…' : <><GitBranch size={16} />连接仓库</>}</Button>
+                  </form>
+                </Modal.Body>
               </>
             ) : modal === 'folder' ? (
               <>
-                <span className="modal-icon folder-modal-icon"><FolderPlus size={22} /></span>
-                <h2 id="modal-title">新建文件夹</h2>
-                <p>为你的文件创建一个新的文件夹。</p>
-                <form onSubmit={createFolder}>
-                  <label>文件夹名称<input autoFocus required value={folderName} onChange={(event) => setFolderName(event.target.value)} placeholder="例如：灵感收集" /></label>
-                  <button className="button button-primary modal-submit" type="submit" disabled={pending}>{pending ? '正在创建…' : <><Check size={16} />创建文件夹</>}</button>
-                </form>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><FolderPlus size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">新建文件夹</Modal.Heading>
+                  <p className={ui.muted}>为你的文件创建一个新的文件夹。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <form onSubmit={createFolder}>
+                    <label className="text-sm font-medium text-slate-700">文件夹名称<Input className={ui.input} autoFocus required value={folderName} onChange={(event: ChangeEvent<HTMLInputElement>) => setFolderName(event.target.value)} placeholder="例如：灵感收集" /></label>
+                    <Button variant="primary" className="modal-submit" type="submit" isDisabled={pending}>{pending ? '正在创建…' : <><Check size={16} />创建文件夹</>}</Button>
+                  </form>
+                </Modal.Body>
               </>
             ) : modal === 'share' ? (
               <>
-                <span className="modal-icon github-modal-icon"><Share2 size={22} /></span>
-                <h2 id="modal-title">分享文件</h2>
-                <p className="share-file-name">{shareTarget?.name}</p>
-                <div className="share-warning"><span className="share-warning-dot" />任何拿到链接的人都可以免登录下载此文件。</div>
-                <form onSubmit={makeShareLink}>
-                  <label>链接有效期
-                    <select className="share-expiry-select" value={shareExpiryDays ?? 'never'} onChange={(event) => setShareExpiryDays(event.target.value === 'never' ? null : Number(event.target.value))}>
-                      <option value="1">1 天</option>
-                      <option value="7">7 天（推荐）</option>
-                      <option value="30">30 天</option>
-                      <option value="never">永久有效</option>
-                    </select>
-                  </label>
-                  <button className="button button-primary modal-submit" type="submit" disabled={pending}>{pending ? '处理中…' : <><Share2 size={16} />生成并复制链接</>}</button>
-                </form>
-                {shareUrl && <div className="share-generated">
-                  <label htmlFor="share-link-input">分享链接（令牌仅显示这一次）</label>
-                  <div className="share-link-row"><input id="share-link-input" readOnly value={shareUrl} onFocus={(event) => event.currentTarget.select()} /><button type="button" aria-label="复制分享链接" onClick={copyShareLink}><Copy size={15} /></button></div>
-                </div>}
-                <div className="share-list">
-                  <strong>有效链接 · {shares.length}</strong>
-                  {shares.map((share) => (
-                    <div className="share-list-item" key={share.id}>
-                      <span>{share.expiresAt ? `${new Date(share.expiresAt).toLocaleDateString('zh-CN')} 过期` : '永久有效'}</span>
-                      <button type="button" disabled={pending} onClick={() => revokeShareLink(share)}>撤销</button>
-                    </div>
-                  ))}
-                  {shares.length === 0 && <span className="share-empty">还没有有效的分享链接</span>}
-                </div>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><Share2 size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">分享文件</Modal.Heading>
+                  <p className="share-file-name text-sm font-medium text-slate-700">{shareTarget?.name}</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <div className="share-warning mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900"><span className="share-warning-dot" />任何拿到链接的人都可以免登录下载此文件。</div>
+                  <form onSubmit={makeShareLink}>
+                    <Select
+                      className="share-expiry-select"
+                      value={shareExpiryDays === null ? 'never' : String(shareExpiryDays)}
+                      onChange={(value) => {
+                        if (typeof value === 'string') setShareExpiryDays(value === 'never' ? null : Number(value))
+                      }}
+                    >
+                      <Label>链接有效期</Label>
+                      <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+                      <Select.Popover>
+                        <ListBox>
+                          <ListBox.Item id="1" textValue="1 天">1 天</ListBox.Item>
+                          <ListBox.Item id="7" textValue="7 天（推荐）">7 天（推荐）</ListBox.Item>
+                          <ListBox.Item id="30" textValue="30 天">30 天</ListBox.Item>
+                          <ListBox.Item id="never" textValue="永久有效">永久有效</ListBox.Item>
+                        </ListBox>
+                      </Select.Popover>
+                    </Select>
+                    <Button variant="primary" className="modal-submit" type="submit" isDisabled={pending}>{pending ? '处理中…' : <><Share2 size={16} />生成并复制链接</>}</Button>
+                  </form>
+                  {shareUrl && <div className="share-generated">
+                    <label className="text-sm font-medium text-slate-700" htmlFor="share-link-input">分享链接（令牌仅显示这一次）</label>
+                    <div className="share-link-row"><Input className={ui.input} id="share-link-input" readOnly value={shareUrl} onFocus={(event: FocusEvent<HTMLInputElement>) => event.currentTarget.select()} /><Button variant="outline" isIconOnly className={ui.iconButton} type="button" aria-label="复制分享链接" onPress={copyShareLink}><Copy size={15} /></Button></div>
+                  </div>}
+                  <div className="share-list">
+                    <strong className="text-sm font-medium text-slate-800">有效链接 · {shares.length}</strong>
+                    {shares.map((share) => (
+                      <div className="share-list-item rounded-lg border border-slate-200" key={share.id}>
+                        <span className="text-sm text-slate-600">{share.expiresAt ? `${new Date(share.expiresAt).toLocaleDateString('zh-CN')} 过期` : '永久有效'}</span>
+                        <Button variant="ghost" type="button" isDisabled={pending} onPress={() => revokeShareLink(share)}>撤销</Button>
+                      </div>
+                    ))}
+                    {shares.length === 0 && <span className="share-empty text-sm text-slate-500">还没有有效的分享链接</span>}
+                  </div>
+                </Modal.Body>
               </>
             ) : modal === 'users' ? (
               <>
-                <span className="modal-icon folder-modal-icon"><Users size={22} /></span>
-                <h2 id="modal-title">账户与权限</h2>
-                <p>首个 CloudGitan 账户为管理员；管理员可以管理后续 GitHub 账户的角色。</p>
-                <div className="admin-users-list">
-                  {users.map((account) => (
-                    <div className="admin-user-row" key={account.id}>
-                      {account.avatarUrl ? <img src={account.avatarUrl} alt="" /> : <span className="admin-user-initial">{account.login[0]?.toUpperCase()}</span>}
-                      <div><strong>{account.name || account.login}</strong><small>@{account.login} · {account.files} 个文件</small></div>
-                      <select aria-label={`${account.login} 的角色`} value={account.role} disabled={pending} onChange={(event) => changeUserRole(account, event.target.value as UserRole)}>
-                        <option value="member">成员</option>
-                        <option value="admin">管理员</option>
-                      </select>
-                    </div>
-                  ))}
-                  {users.length === 0 && <div className="admin-empty">尚无账户记录</div>}
-                </div>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><Users size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">账户与权限</Modal.Heading>
+                  <p className={ui.muted}>首个 CloudGitan 账户为管理员；管理员可以管理后续 GitHub 账户的角色。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <div className="admin-users-list">
+                    {users.map((account) => (
+                      <Card className="admin-user-row p-3" key={account.id}>
+                        {account.avatarUrl ? <img className="h-8 w-8 rounded-full object-cover" src={account.avatarUrl} alt="" /> : <span className="admin-user-initial rounded-full bg-slate-100 font-semibold text-slate-600">{account.login[0]?.toUpperCase()}</span>}
+                        <div><strong className="text-sm text-slate-800">{account.name || account.login}</strong><small className="text-xs text-slate-500">@{account.login} · {account.files} 个文件</small></div>
+                        <Select
+                          className="admin-user-role max-w-32"
+                          aria-label={`${account.login} 的角色`}
+                          value={account.role}
+                          isDisabled={pending}
+                          onChange={(value) => {
+                            if (value === 'member' || value === 'admin') void changeUserRole(account, value)
+                          }}
+                        >
+                          <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+                          <Select.Popover>
+                            <ListBox>
+                              <ListBox.Item id="member" textValue="成员">成员</ListBox.Item>
+                              <ListBox.Item id="admin" textValue="管理员">管理员</ListBox.Item>
+                            </ListBox>
+                          </Select.Popover>
+                        </Select>
+                      </Card>
+                    ))}
+                    {users.length === 0 && <div className="admin-empty text-sm text-slate-500">尚无账户记录</div>}
+                  </div>
+                </Modal.Body>
               </>
             ) : (
               <>
-                <span className="modal-icon github-modal-icon"><Settings size={22} /></span>
-                <h2 id="modal-title">账户设置</h2>
-                <p>GitHub 授权与 CloudGitan 账户信息。</p>
-                <div className="settings-account">
-                  {user?.avatarUrl ? <img src={user.avatarUrl} alt="" /> : <span>{avatarInitial}</span>}
-                  <div><strong>{displayName}</strong><small>@{user?.login} · {user?.role === 'admin' ? '管理员' : '成员'}</small></div>
-                </div>
-                <div className="settings-actions">
-                  {user?.role === 'admin' && <button className="button button-secondary" type="button" onClick={loadAdminUsers}><Users size={16} />管理账户</button>}
-                  <button className="button button-secondary signout-button" type="button" onClick={signOut}><LogOut size={16} />退出 GitHub 登录</button>
-                </div>
-                <div className="modal-note"><ShieldCheck size={15} />令牌使用 AES-GCM 加密后保存在私有控制仓库中。</div>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><Settings size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">账户设置</Modal.Heading>
+                  <p className={ui.muted}>GitHub 授权与 CloudGitan 账户信息。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <Card className="settings-account">
+                    {user?.avatarUrl ? <img className="rounded-full object-cover" src={user.avatarUrl} alt="" /> : <span className="rounded-full bg-slate-100 font-semibold text-slate-600">{avatarInitial}</span>}
+                    <div><strong className="text-sm text-slate-800">{displayName}</strong><small className="text-xs text-slate-500">@{user?.login} · {user?.role === 'admin' ? '管理员' : '成员'}</small></div>
+                  </Card>
+                  <div className="settings-actions">
+                    {user?.role === 'admin' && <Button variant="secondary" type="button" onPress={loadAdminUsers}><Users size={16} />管理账户</Button>}
+                    <Button variant="danger" type="button" onPress={signOut}><LogOut size={16} />退出 GitHub 登录</Button>
+                  </div>
+                  <div className="modal-note rounded-lg border border-blue-100 bg-blue-50 p-3 text-sm text-blue-900"><ShieldCheck size={15} />令牌使用 AES-GCM 加密后保存在私有控制仓库中。</div>
+                </Modal.Body>
               </>
             )}
-          </section>
-        </div>
+          </Modal.Dialog>
+        </Modal.Container>
+      </Modal.Backdrop>
+      {uploadTasks.length > 0 && (
+        <Card className={`upload-tasks ${uploadTasksCollapsed ? 'collapsed' : ''}`} aria-label="上传任务" aria-live="polite">
+          <div className="upload-tasks-header border-b border-slate-200 bg-white px-3">
+            <div className="upload-tasks-title text-sm text-slate-800"><ListTodo size={17} /><strong>上传任务</strong><span className={ui.badge}>{uploadTasks.length}</span></div>
+            <div className="upload-tasks-actions">
+              {uploadTasks.some((task) => task.status === 'completed' || task.status === 'failed') && (
+                <Button className="text-xs" variant="ghost" type="button" onPress={() => setUploadTasks((current) => current.filter((task) => task.status === 'queued' || task.status === 'uploading' || task.status === 'saving'))}>清除已完成</Button>
+              )}
+              <Button className={ui.iconButton} variant="ghost" isIconOnly type="button" aria-label={uploadTasksCollapsed ? '展开上传任务' : '收起上传任务'} onPress={() => setUploadTasksCollapsed((current) => !current)}>
+                {uploadTasksCollapsed ? <ChevronUp size={17} /> : <ChevronDown size={17} />}
+              </Button>
+            </div>
+          </div>
+          {!uploadTasksCollapsed && (
+            <div className="upload-task-list">
+              {uploadTasks.map((task) => (
+                <article className="upload-task border-b border-slate-100" key={task.id}>
+                  <div className="upload-task-main">
+                    <span className={`upload-task-status rounded-full p-1 ${task.status === 'failed' ? 'bg-red-50 text-red-600' : task.status === 'completed' ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-500'}`} aria-hidden="true">
+                      {task.status === 'queued' && <Clock3 size={16} />}
+                      {task.status === 'uploading' && <LoaderCircle className="animate-spin" size={16} />}
+                      {task.status === 'saving' && <LoaderCircle className="animate-spin" size={16} />}
+                      {task.status === 'completed' && <CircleCheck size={16} />}
+                      {task.status === 'failed' && <CircleX size={16} />}
+                    </span>
+                    <span className="upload-task-copy"><strong className="text-sm text-slate-800" title={task.name}>{task.name}</strong><small className="text-xs text-slate-500">{formatBytes(task.size)} · {task.status === 'queued' ? '等待上传' : task.status === 'uploading' ? '正在上传' : task.status === 'saving' ? '正在保存到 GitHub' : task.status === 'completed' ? '上传完成' : '上传失败'}</small></span>
+                    <span className="upload-task-progress text-xs font-medium text-slate-500">{task.progress}%</span>
+                  </div>
+                  <ProgressBar aria-label={`${task.name} 上传进度`} className="upload-task-track" value={task.progress} color={task.status === 'completed' ? 'success' : task.status === 'failed' ? 'danger' : 'accent'}><ProgressBar.Track className="h-1.5 overflow-hidden rounded-full bg-slate-100"><ProgressBar.Fill className="rounded-full transition-[width]" /></ProgressBar.Track></ProgressBar>
+                  {task.error && <p className="upload-task-error rounded-md bg-red-50 px-2 py-1 text-xs text-red-700">{task.error}</p>}
+                </article>
+              ))}
+            </div>
+          )}
+        </Card>
       )}
-      {toast && <div className="toast-message" role="status"><Check size={16} />{toast}</div>}
+      {toast && <div className="toast-message flex items-center gap-2 rounded-lg border border-emerald-200 bg-white px-4 py-3 text-sm text-emerald-800 shadow-lg" role="status"><Check size={16} />{toast}</div>}
     </div>
   )
 }
