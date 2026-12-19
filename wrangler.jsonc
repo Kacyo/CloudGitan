@@ -7,13 +7,13 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*", "/s/*"]
   },
   "vars": {
-    "GITHUB_CONTROL_OWNER": "REPLACE_WITH_OWNER",
+    "GITHUB_CONTROL_OWNER": "Kacyo",
     "GITHUB_CONTROL_REPO": "cloudgitan-data",
     "GITHUB_CONTROL_BRANCH": "main",
-    "APP_ORIGIN": "http://127.0.0.1:5173",
+    "APP_ORIGIN": "https://cloudgitan.kacyo.cc.cd",
     "REPOSITORY_SOFT_LIMIT_GB": "50",
     "MAX_FILE_BYTES": "10485760"
   }

@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   Download,
   File,
   FileImage,
@@ -25,6 +26,7 @@ import {
   Plus,
   Search,
   Settings,
+  Share2,
   ShieldCheck,
   Star,
   Trash2,
@@ -37,13 +39,16 @@ import {
   adminUsers,
   ApiError,
   createFolder as apiCreateFolder,
+  createShare,
   deleteFile,
   downloadUrl,
   getDrive,
+  getShares,
   logout,
   moveFile,
   removeFolder,
   removeRepository,
+  revokeShare,
   toggleStar,
   updateUserRole,
   uploadFile,
@@ -51,6 +56,7 @@ import {
   type CloudUser,
   type DriveFile,
   type DriveSnapshot,
+  type ShareLink,
   type StorageRepository,
   type UserRole,
 } from './api'
@@ -113,7 +119,7 @@ function App() {
   const [activeNav, setActiveNav] = useState('全部文件')
   const [activeFolder, setActiveFolder] = useState('全部文件')
   const [search, setSearch] = useState('')
-  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | null>(null)
+  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | 'share' | null>(null)
   const [capacityAlertDismissed, setCapacityAlertDismissed] = useState(false)
   const [toast, setToast] = useState('')
   const [repoName, setRepoName] = useState('')
@@ -124,6 +130,10 @@ function App() {
   const [pending, setPending] = useState(false)
   const [users, setUsers] = useState<AdminUser[]>([])
   const [sortByName, setSortByName] = useState(false)
+  const [shareTarget, setShareTarget] = useState<DriveFile | null>(null)
+  const [shares, setShares] = useState<ShareLink[]>([])
+  const [shareUrl, setShareUrl] = useState('')
+  const [shareExpiryDays, setShareExpiryDays] = useState<number | null>(7)
   const fileInput = useRef<HTMLInputElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
 
@@ -326,6 +336,68 @@ function App() {
     const target = window.prompt(`将“${file.name}”移动到哪个文件夹？\n${folders.join('、')}`, file.folder)
     if (!target || target === file.folder) return
     await runFileAction(() => moveFile(file.id, target), '文件夹位置已更新')
+  }
+
+  const openShareDialog = async (file: DriveFile) => {
+    setShareTarget(file)
+    setShareUrl('')
+    setShares([])
+    setShareExpiryDays(7)
+    setModal('share')
+    setPending(true)
+    try {
+      setShares((await getShares(file.id)).shares)
+    } catch (error) {
+      setModal(null)
+      notify(error instanceof Error ? error.message : '无法读取分享链接。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const makeShareLink = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!shareTarget) return
+    setPending(true)
+    try {
+      const result = await createShare(shareTarget.id, shareExpiryDays)
+      setShareUrl(result.url)
+      setShares(result.shares)
+      try {
+        await navigator.clipboard.writeText(result.url)
+        notify('分享链接已生成并复制')
+      } catch {
+        notify('分享链接已生成，请在下方手动复制')
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '创建分享链接失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const copyShareLink = async () => {
+    if (!shareUrl) return
+    try {
+      await navigator.clipboard.writeText(shareUrl)
+      notify('分享链接已复制')
+    } catch {
+      notify('无法访问剪贴板，请手动选择并复制链接')
+    }
+  }
+
+  const revokeShareLink = async (share: ShareLink) => {
+    if (!shareTarget) return
+    setPending(true)
+    try {
+      const result = await revokeShare(shareTarget.id, share.id)
+      setShares(result.shares)
+      notify('分享链接已撤销')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '撤销分享链接失败。')
+    } finally {
+      setPending(false)
+    }
   }
 
   useEffect(() => {
@@ -536,6 +608,7 @@ function App() {
                           {openFileMenu === file.id && (
                             <div className="file-action-menu" onClick={(event) => event.stopPropagation()}>
                               <button type="button" onClick={() => showFile(file)}><Download size={14} />下载</button>
+                              <button type="button" onClick={() => openShareDialog(file)}><Share2 size={14} />生成分享链接</button>
                               <button type="button" onClick={() => runFileAction(() => toggleStar(file.id), file.starred ? '已取消星标' : '已添加星标')}><Star size={14} />{file.starred ? '取消星标' : '添加星标'}</button>
                               <button type="button" onClick={() => moveDriveFile(file)}><FolderPlus size={14} />移动到文件夹</button>
                               <button type="button" className="danger-action" onClick={() => deleteDriveFile(file)}><Trash2 size={14} />删除文件</button>
@@ -591,6 +664,38 @@ function App() {
                   <label>文件夹名称<input autoFocus required value={folderName} onChange={(event) => setFolderName(event.target.value)} placeholder="例如：灵感收集" /></label>
                   <button className="button button-primary modal-submit" type="submit" disabled={pending}>{pending ? '正在创建…' : <><Check size={16} />创建文件夹</>}</button>
                 </form>
+              </>
+            ) : modal === 'share' ? (
+              <>
+                <span className="modal-icon github-modal-icon"><Share2 size={22} /></span>
+                <h2 id="modal-title">分享文件</h2>
+                <p className="share-file-name">{shareTarget?.name}</p>
+                <div className="share-warning"><span className="share-warning-dot" />任何拿到链接的人都可以免登录下载此文件。</div>
+                <form onSubmit={makeShareLink}>
+                  <label>链接有效期
+                    <select className="share-expiry-select" value={shareExpiryDays ?? 'never'} onChange={(event) => setShareExpiryDays(event.target.value === 'never' ? null : Number(event.target.value))}>
+                      <option value="1">1 天</option>
+                      <option value="7">7 天（推荐）</option>
+                      <option value="30">30 天</option>
+                      <option value="never">永久有效</option>
+                    </select>
+                  </label>
+                  <button className="button button-primary modal-submit" type="submit" disabled={pending}>{pending ? '处理中…' : <><Share2 size={16} />生成并复制链接</>}</button>
+                </form>
+                {shareUrl && <div className="share-generated">
+                  <label htmlFor="share-link-input">分享链接（令牌仅显示这一次）</label>
+                  <div className="share-link-row"><input id="share-link-input" readOnly value={shareUrl} onFocus={(event) => event.currentTarget.select()} /><button type="button" aria-label="复制分享链接" onClick={copyShareLink}><Copy size={15} /></button></div>
+                </div>}
+                <div className="share-list">
+                  <strong>有效链接 · {shares.length}</strong>
+                  {shares.map((share) => (
+                    <div className="share-list-item" key={share.id}>
+                      <span>{share.expiresAt ? `${new Date(share.expiresAt).toLocaleDateString('zh-CN')} 过期` : '永久有效'}</span>
+                      <button type="button" disabled={pending} onClick={() => revokeShareLink(share)}>撤销</button>
+                    </div>
+                  ))}
+                  {shares.length === 0 && <span className="share-empty">还没有有效的分享链接</span>}
+                </div>
               </>
             ) : modal === 'users' ? (
               <>

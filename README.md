@@ -18,7 +18,13 @@ The OAuth App needs the `read:user` and `repo` scopes so CloudGitan can identify
 
 1. Create a private repository such as `cloudgitan-data`, initialize it with a README, and create a fine-grained PAT limited to that repository with Contents read/write access.
 2. Create a GitHub OAuth App. Its callback URL must be the Worker URL followed by `/api/auth/callback`. For local development, use a separate OAuth App with `http://127.0.0.1:8787/api/auth/callback`.
-3. Edit `wrangler.jsonc`: set `GITHUB_CONTROL_OWNER`, `GITHUB_CONTROL_REPO`, `GITHUB_CONTROL_BRANCH`, and `APP_ORIGIN`. Before production deployment, set `APP_ORIGIN` to the Worker URL, such as `https://cloudgitan.<your-subdomain>.workers.dev`.
+3. Create your private local Worker config by copying the tracked example:
+
+   ```powershell
+   Copy-Item wrangler.example.jsonc wrangler.jsonc
+   ```
+
+   Edit the ignored `wrangler.jsonc`: set `GITHUB_CONTROL_OWNER`, `GITHUB_CONTROL_REPO`, `GITHUB_CONTROL_BRANCH`, and `APP_ORIGIN`. The real config is excluded by `.gitignore`; only the placeholder example is tracked. Before production deployment, set `APP_ORIGIN` to the Worker URL, such as `https://cloudgitan.<your-subdomain>.workers.dev`.
 4. Copy `.dev.vars.example` to `.dev.vars` for local work and fill in the GitHub OAuth values and secrets. Generate strong random values for `SESSION_SECRET` and `TOKEN_ENCRYPTION_SECRET`; do not change the encryption secret after accounts have been created, or stored OAuth tokens cannot be decrypted.
 5. In production, set secrets with Wrangler instead of `.dev.vars`:
 
@@ -30,7 +36,7 @@ The OAuth App needs the `read:user` and `repo` scopes so CloudGitan can identify
    npx wrangler secret put TOKEN_ENCRYPTION_SECRET
    ```
 
-   Set the non-secret values in `wrangler.jsonc`. The control repository must be private and must have a default branch.
+   Set the non-secret values in your local `wrangler.jsonc`. The control repository must be private and must have a default branch.
 
 ## Run locally
 
@@ -57,12 +63,13 @@ npx wrangler login
 npm run deploy
 ```
 
-After deployment, set the OAuth App homepage and callback URLs to the deployed Worker URL and update `APP_ORIGIN` to that same URL.
+After deployment, set the OAuth App homepage and callback URLs to the deployed Worker URL and update `APP_ORIGIN` in your local `wrangler.jsonc` to that same URL.
 
 ## Storage behavior
 
 - Every connected storage repository must be private, writable by the signed-in GitHub account, and have an initialized default branch.
 - Files are stored under `cloudgitan/<github-user-id>/<file-id>/<filename>` in a connected repository. Uploads are assigned to a repository with enough remaining CloudGitan quota.
+- File owners can create public bearer links with 1-, 7-, or 30-day expiration, or choose no expiration. Anyone with an active link can download the file without signing in. The link token is shown only once; only its SHA-256 hash is saved in the account record. Owners can list and revoke links at any time.
 - The displayed capacity is a CloudGitan **soft quota**, configured per connected repository; GitHub does not expose a fixed storage quota for ordinary repositories. The 5 GB warning uses the remaining configured soft quota, not an estimate of GitHub's internal capacity.
 - The default upload limit is 10 MiB per file (`MAX_FILE_BYTES` in `wrangler.jsonc`). GitHub repository contents are managed through the GitHub API, so this is not intended for large media or high-volume archival workloads.
 - Deleting a file also deletes it from GitHub. A repository cannot be disconnected while it still contains indexed files.

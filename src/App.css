@@ -255,5 +255,20 @@ h1 { margin-top: 8px; color: #252733; font: 700 25px/1.3 'Manrope','DM Sans',san
 .admin-user-row img,.admin-user-initial { flex: 0 0 auto; width: 32px; height: 32px; border-radius: 50%; }.admin-user-initial { display: grid; place-items: center; color: #6558cb; background: #eeeaff; font-size: 11px; font-weight: 700; }
 .admin-user-row div { flex: 1; min-width: 0; }.admin-user-row select { max-width: 100px; height: 30px; padding: 0 6px; border: 1px solid #e6e7ed; border-radius: 6px; color: #666977; background: #fff; font-size: 9px; }
 .admin-empty { padding: 26px; color: #999ba6; text-align: center; font-size: 11px; }
+.share-file-name { overflow: hidden; margin-top: 6px; color: #626573; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.share-warning { display: flex; align-items: center; gap: 7px; margin-top: 14px; padding: 10px; border: 1px solid #f3e5c7; border-radius: 7px; color: #927448; background: #fffaf1; font-size: 9px; }
+.share-warning-dot { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #e6a84d; }
+.share-expiry-select { width: 100%; height: 38px; padding: 0 10px; border: 1px solid #e7e8ee; border-radius: 7px; color: #5f6270; background: white; font-size: 11px; font-weight: 400; }
+.share-generated { display: grid; gap: 7px; margin-top: 16px; }
+.share-generated > label { color: #777a87; font-size: 9px; font-weight: 600; }
+.share-link-row { display: flex; gap: 6px; }
+.share-link-row input { min-width: 0; flex: 1; height: 34px; padding: 0 8px; border: 1px solid #e7e8ee; border-radius: 6px; color: #6b62c8; background: #fafaff; font-size: 9px; }
+.share-link-row button { display: grid; width: 36px; flex: 0 0 auto; place-items: center; border: 1px solid #e7e8ee; border-radius: 6px; color: #7164d4; background: #fff; }
+.share-link-row button:hover { background: #f3f1ff; }
+.share-list { display: grid; gap: 7px; margin-top: 17px; }
+.share-list > strong { color: #666977; font-size: 10px; }
+.share-list-item { display: flex; align-items: center; justify-content: space-between; padding: 7px 9px; border: 1px solid #eff0f4; border-radius: 6px; color: #8d909d; font-size: 9px; }
+.share-list-item button { border: 0; color: #c06464; background: transparent; font-size: 9px; }
+.share-empty { padding: 7px 0; color: #a0a2ad; font-size: 9px; }
 button:disabled { cursor: not-allowed; opacity: .6; }
 @media (max-width: 480px) { .auth-card { padding: 28px 22px; }.auth-footer { font-size: 8px; }.settings-actions { flex-direction: column; } }

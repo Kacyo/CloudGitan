@@ -49,6 +49,12 @@ export interface AdminUser extends CloudUser {
   files: number
 }
 
+export interface ShareLink {
+  id: string
+  createdAt: string
+  expiresAt: string | null
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -121,6 +127,21 @@ export function deleteFile(id: string): Promise<{ files: DriveFile[] }> {
 
 export function downloadUrl(id: string): string {
   return `/api/files/${encodeURIComponent(id)}/content`
+}
+
+export function getShares(fileId: string): Promise<{ shares: ShareLink[] }> {
+  return request(`/api/files/${encodeURIComponent(fileId)}/shares`)
+}
+
+export function createShare(fileId: string, expiresInDays: number | null): Promise<{ share: ShareLink; url: string; shares: ShareLink[] }> {
+  return request(`/api/files/${encodeURIComponent(fileId)}/shares`, {
+    method: 'POST',
+    body: JSON.stringify({ expiresInDays }),
+  })
+}
+
+export function revokeShare(fileId: string, shareId: string): Promise<{ shares: ShareLink[] }> {
+  return request(`/api/files/${encodeURIComponent(fileId)}/shares/${encodeURIComponent(shareId)}`, { method: 'DELETE' })
 }
 
 export function logout(): Promise<{ ok: boolean }> {

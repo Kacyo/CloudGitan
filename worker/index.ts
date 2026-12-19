@@ -28,6 +28,15 @@ interface Account {
   repositories: StorageRepository[]
   files: DriveFile[]
   folders: string[]
+  shareLinks?: ShareLink[]
+}
+
+interface ShareLink {
+  id: string
+  fileId: string
+  tokenHash: string
+  createdAt: string
+  expiresAt: string | null
 }
 
 interface StorageRepository {
@@ -313,6 +322,24 @@ function randomState(): string {
   return toBase64Url(crypto.getRandomValues(new Uint8Array(24)))
 }
 
+function newShareToken(): string {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(32)))
+}
+
+async function hashShareToken(token: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', arrayBuffer(textEncoder.encode(token)))
+  return toBase64Url(new Uint8Array(hash))
+}
+
+function sameSecret(left: string, right: string): boolean {
+  if (left.length !== right.length) return false
+  let difference = 0
+  for (let index = 0; index < left.length; index += 1) {
+    difference |= left.charCodeAt(index) ^ right.charCodeAt(index)
+  }
+  return difference === 0
+}
+
 function hasControlCharacters(value: string): boolean {
   return Array.from(value).some((character) => {
     const code = character.codePointAt(0) ?? 0
@@ -401,6 +428,7 @@ async function finishLogin(request: Request, env: Env): Promise<Response> {
     repositories: existing?.repositories ?? [],
     files: existing?.files ?? [],
     folders: existing?.folders ?? [],
+    shareLinks: existing?.shareLinks ?? [],
   }))
 
   const session = await signSession(profile.id, env)
@@ -439,6 +467,12 @@ function lookupFile(account: Account, id: string): DriveFile {
   const file = account.files.find((candidate) => candidate.id === id)
   if (!file) fail(404, '文件不存在。')
   return file
+}
+
+function activeShareLinks(account: Account, fileId: string): ShareLink[] {
+  return (account.shareLinks ?? []).filter((share) =>
+    share.fileId === fileId && (share.expiresAt === null || Date.parse(share.expiresAt) > Date.now()),
+  )
 }
 
 async function githubRepo(token: string, owner: string, name: string): Promise<{
@@ -589,6 +623,40 @@ async function deleteGithubFile(token: string, repository: StorageRepository, fi
   })
 }
 
+async function servePublicShare(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'HEAD') fail(405, '分享链接仅支持下载文件。')
+  const parts = new URL(request.url).pathname.split('/')
+  const userId = Number(parts[2])
+  const shareId = parts[3]
+  const token = parts[4]
+  if (parts.length !== 5 || !Number.isSafeInteger(userId) || !shareId || !token) fail(404, '分享链接无效或已失效。')
+
+  const stored = await readControlJson<Account>(env, ACCOUNT_PATH(userId))
+  if (!stored) fail(404, '分享链接无效或已失效。')
+  const tokenHash = await hashShareToken(token)
+  const share = (stored.value.shareLinks ?? []).find((item) => item.id === shareId && sameSecret(item.tokenHash, tokenHash))
+  if (!share || (share.expiresAt !== null && Date.parse(share.expiresAt) <= Date.now())) {
+    fail(404, '分享链接无效或已过期。')
+  }
+  const file = stored.value.files.find((item) => item.id === share.fileId)
+  if (!file) fail(404, '分享文件不存在或已删除。')
+  const repository = stored.value.repositories.find((item) => item.id === file.repoId)
+  if (!repository) fail(404, '分享文件所在仓库已断开。')
+  const response = await githubRequest(
+    await getGithubToken(stored.value, env),
+    `/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}/contents/${encodePath(file.path)}?ref=${encodeURIComponent(repository.branch)}`,
+    { headers: { Accept: 'application/vnd.github.raw' } },
+  )
+  const headers = new Headers({
+    'Content-Type': file.contentType,
+    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  })
+  return new Response(request.method === 'HEAD' ? null : response.body, { status: 200, headers })
+}
+
 async function api(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url)
   const path = url.pathname
@@ -652,6 +720,61 @@ async function api(request: Request, env: Env): Promise<Response> {
     })
     return json({ repositories: repositorySummary(account) })
   }
+  const sharesMatch = path.match(/^\/api\/files\/([^/]+)\/shares(?:\/([^/]+))?$/)
+  if (sharesMatch) {
+    const fileId = decodeURIComponent(sharesMatch[1])
+    lookupFile(account, fileId)
+    if (!sharesMatch[2] && method === 'GET') {
+      return json({
+        shares: activeShareLinks(account, fileId).map(({ id, createdAt, expiresAt }) => ({ id, createdAt, expiresAt })),
+      })
+    }
+    if (!sharesMatch[2] && method === 'POST') {
+      const body = await request.json() as { expiresInDays?: number | null }
+      const expiresInDays = body.expiresInDays === undefined ? 7 : body.expiresInDays
+      if (expiresInDays !== null && expiresInDays !== 1 && expiresInDays !== 7 && expiresInDays !== 30) {
+        fail(400, '分享链接有效期只能选择 1、7、30 天或永久有效。')
+      }
+      const now = new Date()
+      const token = newShareToken()
+      const share: ShareLink = {
+        id: crypto.randomUUID(),
+        fileId,
+        tokenHash: await hashShareToken(token),
+        createdAt: now.toISOString(),
+        expiresAt: expiresInDays === null ? null : new Date(now.getTime() + expiresInDays * 86_400_000).toISOString(),
+      }
+      const updated = await mutateAccount(env, userId, (current) => {
+        if (!current) fail(401, '账户数据不存在。')
+        const existingShares = current.shareLinks ?? []
+        const activeCount = activeShareLinks(current, fileId).length
+        if (activeCount >= 20) fail(409, '此文件最多同时保留 20 个有效分享链接。')
+        return {
+          ...current,
+          shareLinks: [...existingShares.filter((item) => item.expiresAt === null || Date.parse(item.expiresAt) > Date.now()), share],
+        }
+      })
+      const shareUrl = new URL(`/s/${userId}/${share.id}/${token}`, url.origin).toString()
+      return json({
+        share: { id: share.id, createdAt: share.createdAt, expiresAt: share.expiresAt },
+        url: shareUrl,
+        shares: activeShareLinks(updated, fileId).map(({ id, createdAt, expiresAt }) => ({ id, createdAt, expiresAt })),
+      }, 201)
+    }
+    if (sharesMatch[2] && method === 'DELETE') {
+      const shareId = decodeURIComponent(sharesMatch[2])
+      account = await mutateAccount(env, userId, (current) => {
+        if (!current) fail(401, '账户数据不存在。')
+        return {
+          ...current,
+          shareLinks: (current.shareLinks ?? []).filter((share) => share.fileId !== fileId || share.id !== shareId),
+        }
+      })
+      return json({
+        shares: activeShareLinks(account, fileId).map(({ id, createdAt, expiresAt }) => ({ id, createdAt, expiresAt })),
+      })
+    }
+  }
   const fileMatch = path.match(/^\/api\/files\/([^/]+)(?:\/(content|star))?$/)
   if (fileMatch) {
     const fileId = decodeURIComponent(fileMatch[1])
@@ -698,7 +821,11 @@ async function api(request: Request, env: Env): Promise<Response> {
       await deleteGithubFile(await getGithubToken(account, env), repository, file)
       account = await mutateAccount(env, userId, (current) => {
         if (!current) fail(401, '账户数据不存在。')
-        return { ...current, files: current.files.filter((item) => item.id !== fileId) }
+        return {
+          ...current,
+          files: current.files.filter((item) => item.id !== fileId),
+          shareLinks: (current.shareLinks ?? []).filter((share) => share.fileId !== fileId),
+        }
       })
       return json({ files: account.files })
     }
@@ -737,7 +864,9 @@ async function api(request: Request, env: Env): Promise<Response> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
-      if (new URL(request.url).pathname.startsWith('/api/')) return await api(request, env)
+      const path = new URL(request.url).pathname
+      if (path.startsWith('/s/')) return await servePublicShare(request, env)
+      if (path.startsWith('/api/')) return await api(request, env)
       return await env.ASSETS.fetch(request)
     } catch (error) {
       if (error instanceof ApiError) return json({ error: error.message }, error.status)
