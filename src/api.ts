@@ -73,6 +73,17 @@ export interface ForumPost {
   title: string
   content: string
   createdAt: string
+  replies: ForumReply[]
+}
+
+export interface ForumReply {
+  id: string
+  authorId: number
+  authorLogin: string
+  authorName: string
+  authorAvatarUrl: string
+  content: string
+  createdAt: string
 }
 
 export interface ForumReport {
@@ -264,6 +275,13 @@ export function createForumPost(title: string, content: string): Promise<{ post:
   })
 }
 
+export function createForumReply(postId: string, content: string): Promise<{ reply: ForumReply }> {
+  return request(`/api/forum/posts/${encodeURIComponent(postId)}/replies`, {
+    method: 'POST',
+    body: JSON.stringify({ content }),
+  })
+}
+
 export function reportForumPost(postId: string, reason: string): Promise<{ reported: boolean }> {
   return request(`/api/forum/posts/${encodeURIComponent(postId)}/reports`, {
     method: 'POST',
@@ -273,6 +291,10 @@ export function reportForumPost(postId: string, reason: string): Promise<{ repor
 
 export function deleteForumPost(postId: string): Promise<{ posts: ForumPost[]; reports: ForumReport[] }> {
   return request(`/api/admin/forum/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' })
+}
+
+export function deleteForumReply(postId: string, replyId: string): Promise<{ ok: boolean }> {
+  return request(`/api/admin/forum/posts/${encodeURIComponent(postId)}/replies/${encodeURIComponent(replyId)}`, { method: 'DELETE' })
 }
 
 export function deleteForumReport(reportId: string): Promise<{ reports: ForumReport[] }> {

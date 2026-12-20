@@ -90,6 +90,17 @@ interface ForumPost {
   title: string
   content: string
   createdAt: string
+  replies?: ForumReply[]
+}
+
+interface ForumReply {
+  id: string
+  authorId: number
+  authorLogin: string
+  authorName: string
+  authorAvatarUrl: string
+  content: string
+  createdAt: string
 }
 
 interface ForumReport {
@@ -906,7 +917,7 @@ async function api(request: Request, env: Env): Promise<Response> {
     const data = (await readForumData(env, config)).value
     return json({
       enabled: true,
-      posts: data.posts.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      posts: data.posts.map((post) => ({ ...post, replies: post.replies ?? [] })).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
       reports: account.user.role === 'admin' ? data.reports.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)) : [],
       announcement: config.announcement ?? data.announcement,
     })
@@ -961,12 +972,44 @@ async function api(request: Request, env: Env): Promise<Response> {
       title,
       content,
       createdAt: new Date().toISOString(),
+      replies: [],
     }
     const data = await mutateForumData(env, config, (current) => {
       if (current.posts.length >= 1000) fail(409, '论坛帖子数量已达到上限。')
       return { ...current, posts: [post, ...current.posts] }
     })
-    return json({ post, posts: data.posts }, 201)
+    return json({ post, posts: data.posts.map((item) => ({ ...item, replies: item.replies ?? [] })) }, 201)
+  }
+  const forumReplyMatch = path.match(/^\/api\/forum\/posts\/([^/]+)\/replies$/)
+  if (forumReplyMatch && method === 'POST') {
+    const config = (await loadForumConfig(env)).value
+    if (!config.enabled) fail(404, '实验性论坛尚未开启。')
+    const postId = decodeURIComponent(forumReplyMatch[1])
+    const body = await request.json() as { content?: string }
+    const content = body.content?.trim()
+    if (!content || content.length > 5000) fail(400, '回复内容需为 1 到 5000 个字符。')
+    const reply: ForumReply = {
+      id: crypto.randomUUID(),
+      authorId: account.user.id,
+      authorLogin: account.user.login,
+      authorName: account.user.name || account.user.login,
+      authorAvatarUrl: account.user.avatarUrl,
+      content,
+      createdAt: new Date().toISOString(),
+    }
+    await mutateForumData(env, config, (current) => {
+      const post = current.posts.find((item) => item.id === postId)
+      if (!post) fail(404, '帖子不存在或已删除。')
+      const totalReplies = current.posts.reduce((count, item) => count + (item.replies?.length ?? 0), 0)
+      if ((post.replies?.length ?? 0) >= 200 || totalReplies >= 5000) fail(409, '回复数量已达到上限。')
+      return {
+        ...current,
+        posts: current.posts.map((item) => item.id === postId
+          ? { ...item, replies: [...(item.replies ?? []), reply] }
+          : item),
+      }
+    })
+    return json({ reply }, 201)
   }
   const forumReportMatch = path.match(/^\/api\/forum\/posts\/([^/]+)\/reports$/)
   if (forumReportMatch && method === 'POST') {
@@ -997,6 +1040,20 @@ async function api(request: Request, env: Env): Promise<Response> {
       }
     })
     return json({ reported: true }, 201)
+  }
+  const adminForumReplyMatch = path.match(/^\/api\/admin\/forum\/posts\/([^/]+)\/replies\/([^/]+)$/)
+  if (adminForumReplyMatch && method === 'DELETE') {
+    if (account.user.role !== 'admin') fail(403, '只有管理员可以删除回复。')
+    const config = (await loadForumConfig(env)).value
+    const postId = decodeURIComponent(adminForumReplyMatch[1])
+    const replyId = decodeURIComponent(adminForumReplyMatch[2])
+    await mutateForumData(env, config, (current) => ({
+      ...current,
+      posts: current.posts.map((post) => post.id === postId
+        ? { ...post, replies: (post.replies ?? []).filter((reply) => reply.id !== replyId) }
+        : post),
+    }))
+    return json({ ok: true })
   }
   const adminForumPostMatch = path.match(/^\/api\/admin\/forum\/posts\/([^/]+)$/)
   if (adminForumPostMatch && method === 'DELETE') {

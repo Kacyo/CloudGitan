@@ -49,9 +49,11 @@ import {
   ApiError,
   createFolder as apiCreateFolder,
   createForumPost,
+  createForumReply,
   createShare,
   deleteForumPost,
   deleteForumReport,
+  deleteForumReply,
   deleteFile,
   downloadUrl,
   getForum,
@@ -75,6 +77,7 @@ import {
   type DriveSnapshot,
   type ForumConfig,
   type ForumPost,
+  type ForumReply,
   type ForumReport,
   type ForumSnapshot,
   type ShareLink,
@@ -159,7 +162,7 @@ function App() {
   const [activeNav, setActiveNav] = useState('全部文件')
   const [activeFolder, setActiveFolder] = useState('全部文件')
   const [search, setSearch] = useState('')
-  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | 'share' | 'forum-admin' | null>(null)
+  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | 'share' | 'forum-admin' | 'forum-compose' | null>(null)
   const [capacityAlertDismissed, setCapacityAlertDismissed] = useState(false)
   const [toast, setToast] = useState('')
   const [repoName, setRepoName] = useState('')
@@ -180,6 +183,8 @@ function App() {
   const [forumConfig, setForumConfig] = useState<ForumConfig>({ enabled: false, repositoryMode: 'control', owner: '', name: '', branch: '' })
   const [forumPostTitle, setForumPostTitle] = useState('')
   const [forumPostContent, setForumPostContent] = useState('')
+  const [replyingToPostId, setReplyingToPostId] = useState<string | null>(null)
+  const [forumReplyContent, setForumReplyContent] = useState('')
   const [announcementTitle, setAnnouncementTitle] = useState('')
   const [announcementContent, setAnnouncementContent] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)
@@ -347,12 +352,50 @@ function App() {
       await createForumPost(forumPostTitle, forumPostContent)
       setForumPostTitle('')
       setForumPostContent('')
+      setModal(null)
       await refreshForum()
       notify('帖子已发布')
     } catch (error) {
       notify(error instanceof Error ? error.message : '发布帖子失败。')
     } finally {
       setPending(false)
+    }
+  }
+
+  const submitForumReply = async (event: FormEvent<HTMLFormElement>, postId: string) => {
+    event.preventDefault()
+    setPending(true)
+    try {
+      const { reply } = await createForumReply(postId, forumReplyContent)
+      setForum((current) => ({
+        ...current,
+        posts: current.posts.map((post) => post.id === postId
+          ? { ...post, replies: [...post.replies, reply] }
+          : post),
+      }))
+      setForumReplyContent('')
+      setReplyingToPostId(null)
+      notify('回复已发布')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '发布回复失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const removeForumReply = async (postId: string, reply: ForumReply) => {
+    if (!window.confirm('删除这条回复？')) return
+    try {
+      await deleteForumReply(postId, reply.id)
+      setForum((current) => ({
+        ...current,
+        posts: current.posts.map((post) => post.id === postId
+          ? { ...post, replies: post.replies.filter((item) => item.id !== reply.id) }
+          : post),
+      }))
+      notify('回复已删除')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '删除回复失败。')
     }
   }
 
@@ -771,14 +814,18 @@ function App() {
                   <small className="mt-2 block text-xs text-blue-700">管理员公告 · {relativeTime(forum.announcement.updatedAt)}</small>
                 </Card>
               )}
-              <Card className="forum-composer mb-5 p-4">
-                <h2 className="text-base font-semibold text-slate-900">发布新帖子</h2>
-                <form className="forum-form" onSubmit={submitForumPost}>
-                  <Input aria-label="帖子标题" required maxLength={120} value={forumPostTitle} onChange={(event: ChangeEvent<HTMLInputElement>) => setForumPostTitle(event.target.value)} placeholder="标题" />
-                  <textarea className="forum-textarea" aria-label="帖子内容" required maxLength={15000} rows={5} value={forumPostContent} onChange={(event) => setForumPostContent(event.target.value)} placeholder="写下你想分享的内容..." />
-                  <div className="flex justify-end"><Button variant="primary" type="submit" isDisabled={pending || !forumPostTitle.trim() || !forumPostContent.trim()}>发布帖子</Button></div>
-                </form>
-              </Card>
+              <Button
+                className="forum-compose-fab"
+                variant="primary"
+                type="button"
+                onPress={() => {
+                  setForumPostTitle('')
+                  setForumPostContent('')
+                  setModal('forum-compose')
+                }}
+              >
+                <Plus size={18} />发布新帖子
+              </Button>
               {user?.role === 'admin' && forum.reports.length > 0 && (
                 <Card className="forum-reports mb-5 p-4">
                   <h2 className="mb-3 flex items-center gap-2 text-base font-semibold text-slate-900"><Flag size={17} />待处理举报 · {forum.reports.length}</h2>
@@ -813,6 +860,45 @@ function App() {
                     </div>
                     <h3 className="mt-3 text-base font-semibold text-slate-900">{post.title}</h3>
                     <p className="forum-post-content mt-2 whitespace-pre-wrap text-sm text-slate-700">{post.content}</p>
+                    <div className="forum-replies">
+                      <div className="forum-replies-heading">
+                        <span className="text-xs font-medium text-slate-500">{post.replies.length} 条回复</span>
+                        <Button
+                          variant="ghost"
+                          type="button"
+                          onPress={() => {
+                            setReplyingToPostId((current) => current === post.id ? null : post.id)
+                            setForumReplyContent('')
+                          }}
+                        >
+                          <MessageSquare size={15} />回复
+                        </Button>
+                      </div>
+                      {post.replies.map((reply) => (
+                        <article className="forum-reply" key={reply.id}>
+                          {reply.authorAvatarUrl
+                            ? <img src={reply.authorAvatarUrl} alt="" className="h-7 w-7 rounded-full object-cover" />
+                            : <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-slate-100 text-xs font-semibold text-slate-600">{reply.authorLogin[0]?.toUpperCase()}</span>}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-baseline gap-x-2">
+                              <strong className="text-xs text-slate-800">{reply.authorName}</strong>
+                              <small className="text-xs text-slate-500">@{reply.authorLogin} · {relativeTime(reply.createdAt)}</small>
+                            </div>
+                            <p className="forum-post-content mt-1 whitespace-pre-wrap text-sm text-slate-700">{reply.content}</p>
+                          </div>
+                          {user?.role === 'admin' && <Button variant="ghost" isIconOnly className={ui.iconButton} type="button" aria-label="删除回复" onPress={() => void removeForumReply(post.id, reply)}><Trash2 size={14} /></Button>}
+                        </article>
+                      ))}
+                      {replyingToPostId === post.id && (
+                        <form className="forum-reply-form" onSubmit={(event) => void submitForumReply(event, post.id)}>
+                          <textarea className="forum-textarea" aria-label={`回复帖子 ${post.title}`} required maxLength={5000} rows={3} value={forumReplyContent} onChange={(event) => setForumReplyContent(event.target.value)} placeholder="写下你的回复..." />
+                          <div className="flex justify-end gap-2">
+                            <Button variant="ghost" type="button" onPress={() => setReplyingToPostId(null)}>取消</Button>
+                            <Button variant="primary" type="submit" isDisabled={pending || !forumReplyContent.trim()}>发布回复</Button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
                   </Card>
                 ))}
                 {forum.posts.length === 0 && <Card className="forum-empty p-8 text-center text-sm text-slate-500">还没有帖子，来发布第一篇吧。</Card>}
@@ -1087,6 +1173,21 @@ function App() {
                     ))}
                     {users.length === 0 && <div className="admin-empty text-sm text-slate-500">尚无账户记录</div>}
                   </div>
+                </Modal.Body>
+              </>
+            ) : modal === 'forum-compose' ? (
+              <>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><MessageSquare size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">发布新帖子</Modal.Heading>
+                  <p className={ui.muted}>分享想法、提问或交流使用经验。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <form className="forum-form" onSubmit={submitForumPost}>
+                    <Input aria-label="帖子标题" required maxLength={120} value={forumPostTitle} onChange={(event: ChangeEvent<HTMLInputElement>) => setForumPostTitle(event.target.value)} placeholder="标题" />
+                    <textarea className="forum-textarea" aria-label="帖子内容" required maxLength={15000} rows={7} value={forumPostContent} onChange={(event) => setForumPostContent(event.target.value)} placeholder="写下你想分享的内容..." />
+                    <Button variant="primary" type="submit" isDisabled={pending || !forumPostTitle.trim() || !forumPostContent.trim()}>{pending ? '正在发布…' : '发布帖子'}</Button>
+                  </form>
                 </Modal.Body>
               </>
             ) : modal === 'forum-admin' ? (
