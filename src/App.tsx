@@ -14,6 +14,7 @@ import {
   Clock3,
   Cloud,
   Copy,
+  KeyRound,
   Download,
   File,
   FileImage,
@@ -50,6 +51,7 @@ import {
   addRepository as apiAddRepository,
   adminUsers,
   ApiError,
+  createRepositoryShare,
   createFolder as apiCreateFolder,
   createForumPost,
   createForumReply,
@@ -63,16 +65,20 @@ import {
   getForumConfig,
   getForumMembers,
   getDrive,
+  getRepositoryShares,
   getShares,
   logout,
   moveFile,
   removeFolder,
   removeRepository,
+  redeemSharedRepository,
+  revokeRepositoryShare,
   revokeShare,
   reportForumPost,
   setForumPostPinned,
   setForumPostReaction,
   toggleStar,
+  unlinkSharedRepository,
   updateForumAnnouncement,
   updateForumConfig,
   updateUserRole,
@@ -88,7 +94,9 @@ import {
   type ForumReply,
   type ForumReport,
   type ForumSnapshot,
+  type RepositoryShare,
   type ShareLink,
+  type SharedRepositoryPermission,
   type StorageRepository,
   type UserRole,
 } from './api'
@@ -275,7 +283,7 @@ function App() {
   const [activeNav, setActiveNav] = useState('全部文件')
   const [activeFolder, setActiveFolder] = useState('全部文件')
   const [search, setSearch] = useState('')
-  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | 'share' | 'forum-admin' | 'forum-compose' | null>(null)
+  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | 'share' | 'repository-share' | 'repository-link' | 'forum-admin' | 'forum-compose' | null>(null)
   const [capacityAlertDismissed, setCapacityAlertDismissed] = useState(false)
   const [toast, setToast] = useState('')
   const [repoName, setRepoName] = useState('')
@@ -289,6 +297,12 @@ function App() {
   const [shares, setShares] = useState<ShareLink[]>([])
   const [shareUrl, setShareUrl] = useState('')
   const [shareExpiryDays, setShareExpiryDays] = useState<number | null>(7)
+  const [shareRepository, setShareRepository] = useState<StorageRepository | null>(null)
+  const [repositoryShareLinks, setRepositoryShareLinks] = useState<RepositoryShare[]>([])
+  const [repositoryShareCode, setRepositoryShareCode] = useState('')
+  const [repositorySharePermission, setRepositorySharePermission] = useState<SharedRepositoryPermission>('read')
+  const [selectedShareRepositoryIds, setSelectedShareRepositoryIds] = useState<string[]>([])
+  const [redeemCode, setRedeemCode] = useState('')
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([])
   const [uploadTasksCollapsed, setUploadTasksCollapsed] = useState(false)
   const [forum, setForum] = useState<ForumSnapshot>({ enabled: false, posts: [], reports: [], announcement: null })
@@ -304,6 +318,7 @@ function App() {
   const [announcementContent, setAnnouncementContent] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
+  const uploadRepositoryId = useRef<string | undefined>(undefined)
   const uploadTaskId = useRef(0)
 
   const displayName = user?.name || user?.login || 'GitHub 用户'
@@ -311,6 +326,7 @@ function App() {
   const capacityGb = capacityBytes / 1024 ** 3
   const remainingGb = remainingBytes / 1024 ** 3
   const needsRepository = repositories.length > 0 && remainingBytes <= 5 * 1024 ** 3
+  const hasOwnedRepository = repositories.some((repository) => repository.sharedByUserId === undefined)
 
   const applySnapshot = useCallback((snapshot: DriveSnapshot) => {
     setUser(snapshot.user)
@@ -633,7 +649,7 @@ function App() {
         }
         setUploadTasks((current) => current.map((task) => task.id === taskId ? { ...task, status: 'uploading' } : task))
         try {
-          await uploadFile(file, folder, undefined, (progress) => {
+          await uploadFile(file, folder, uploadRepositoryId.current, (progress) => {
             setUploadTasks((current) => current.map((task) => task.id === taskId
               ? { ...task, progress: Math.min(95, Math.floor(progress * 95)), status: progress >= 1 ? 'saving' : 'uploading' }
               : task))
@@ -664,6 +680,7 @@ function App() {
       else notify(`已将 ${uploaded} 个文件上传到 GitHub`)
     } finally {
       setPending(false)
+      uploadRepositoryId.current = undefined
       event.target.value = ''
     }
   }
@@ -772,8 +789,83 @@ function App() {
   }
 
   const deleteRepositoryById = async (repository: StorageRepository) => {
+    if (repository.sharedByUserId !== undefined) {
+      const ownerId = repository.sharedByUserId
+      const shareId = repository.shareId
+      if (!shareId || !window.confirm(`取消链接 ${repository.owner}/${repository.name}？`)) return
+      await runFileAction(() => unlinkSharedRepository(ownerId, repository.id, shareId), '已取消共享仓库链接')
+      return
+    }
     if (!window.confirm(`断开仓库 ${repository.owner}/${repository.name}？仓库中的文件必须先删除或迁移。`)) return
     await runFileAction(() => removeRepository(repository.id), '仓库已断开')
+  }
+
+  const openRepositoryShareDialog = async (repository: StorageRepository) => {
+    setShareRepository(repository)
+    setRepositoryShareCode('')
+    setRepositorySharePermission('read')
+    setSelectedShareRepositoryIds([repository.id])
+    setModal('repository-share')
+    setPending(true)
+    try {
+      setRepositoryShareLinks((await getRepositoryShares(repository.id)).shares)
+    } catch (error) {
+      setModal(null)
+      notify(error instanceof Error ? error.message : '无法读取仓库共享设置。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const createRepositoryShareCode = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!shareRepository) return
+    setPending(true)
+    try {
+      const result = await createRepositoryShare(shareRepository.id, selectedShareRepositoryIds, repositorySharePermission)
+      setRepositoryShareCode(result.code)
+      setRepositoryShareLinks(result.shares)
+      try {
+        await navigator.clipboard.writeText(result.code)
+        notify('分享码已生成并复制')
+      } catch {
+        notify('分享码已生成，请复制下方代码')
+      }
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '生成分享码失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const revokeRepositoryShareCode = async (share: RepositoryShare) => {
+    if (!shareRepository || !window.confirm('撤销此共享？已链接的朋友也会立即失去访问权限。')) return
+    setPending(true)
+    try {
+      const result = await revokeRepositoryShare(shareRepository.id, share.id)
+      setRepositoryShareLinks(result.shares)
+      setRepositoryShareCode('')
+      notify('仓库共享已撤销')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '撤销共享失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const redeemRepositoryShareCode = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setPending(true)
+    try {
+      applySnapshot(await redeemSharedRepository(redeemCode))
+      setRedeemCode('')
+      setModal(null)
+      notify('共享仓库已链接')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '链接共享仓库失败。')
+    } finally {
+      setPending(false)
+    }
   }
 
   const deleteDriveFile = async (file: DriveFile) => {
@@ -896,7 +988,7 @@ function App() {
           <ChevronDown size={16} />
         </Button>
 
-        <Button variant="primary" className="upload-button" type="button" isDisabled={pending || repositories.length === 0} onPress={() => fileInput.current?.click()}>
+        <Button variant="primary" className="upload-button" type="button" isDisabled={pending || !hasOwnedRepository} onPress={() => { uploadRepositoryId.current = undefined; fileInput.current?.click() }}>
           <Upload size={17} /><span>上传文件</span><Plus size={16} className="upload-plus" />
         </Button>
         <input ref={fileInput} className="sr-only" type="file" multiple title="每个文件最大 100 MiB" onChange={handleUpload} />
@@ -1122,7 +1214,7 @@ function App() {
             </div>
             <div className="welcome-actions">
               <Button variant="secondary" type="button" onPress={() => setModal('folder')}><FolderPlus size={17} />新建文件夹</Button>
-              <Button variant="primary" type="button" isDisabled={pending || repositories.length === 0} onPress={() => fileInput.current?.click()}><Upload size={17} />上传文件</Button>
+              <Button variant="primary" type="button" isDisabled={pending || !hasOwnedRepository} onPress={() => { uploadRepositoryId.current = undefined; fileInput.current?.click() }}><Upload size={17} />上传文件</Button>
             </div>
           </section>
 
@@ -1159,7 +1251,10 @@ function App() {
           <section className="repositories-section">
             <div className="section-heading">
               <div><h2 className="text-base font-semibold text-slate-900">存储仓库</h2><p className="mt-1 text-sm text-slate-500">你的文件分布在这些 GitHub 仓库中</p></div>
-              <Button variant="ghost" className="text-button" type="button" onPress={() => setModal('repository')}><Plus size={16} />添加仓库</Button>
+              <div className="repository-heading-actions">
+                <Button variant="outline" type="button" onPress={() => { setRedeemCode(''); setModal('repository-link') }}><KeyRound size={15} />输入分享码</Button>
+                <Button variant="ghost" className="text-button" type="button" onPress={() => setModal('repository')}><Plus size={16} />添加仓库</Button>
+              </div>
             </div>
             <div className="repository-grid">
               {repositories.map((repository) => {
@@ -1168,12 +1263,36 @@ function App() {
                   <Card className="repository-card p-4" key={repository.id}>
                     <div className="repo-card-top">
                       <span className="repo-mark rounded-lg bg-slate-100 text-slate-600"><GitBranch size={19} /></span>
-                      <Button type="button" variant="ghost" isIconOnly className={`${ui.iconButton} repo-menu`} aria-label={`断开 ${repository.name}`} onPress={() => deleteRepositoryById(repository)}><Trash2 size={16} /></Button>
+                      <div className="repo-card-actions">
+                        {repository.sharedByUserId !== undefined
+                          ? <Button type="button" variant="ghost" isIconOnly className={ui.iconButton} aria-label={`取消链接 ${repository.name}`} onPress={() => void deleteRepositoryById(repository)}><X size={16} /></Button>
+                          : <>
+                            <Button type="button" variant="ghost" isIconOnly className={ui.iconButton} aria-label={`共享 ${repository.name}`} onPress={() => void openRepositoryShareDialog(repository)}><Share2 size={16} /></Button>
+                            <Button type="button" variant="ghost" isIconOnly className={`${ui.iconButton} repo-menu`} aria-label={`断开 ${repository.name}`} onPress={() => void deleteRepositoryById(repository)}><Trash2 size={16} /></Button>
+                          </>}
+                      </div>
                     </div>
                     <div className="repo-name font-medium text-slate-900">{repository.name}</div>
-                    <div className="repo-owner text-sm text-slate-500">{repository.owner} <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">私有</span></div>
+                    <div className="repo-owner text-sm text-slate-500">
+                      {repository.owner} <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-600">私有</span>
+                      {repository.sharedByUserId !== undefined && <span className="repo-shared-label">{repository.sharedAccess === 'write' ? '读写' : '只读'} · @{repository.sharedByLogin}</span>}
+                    </div>
                     <div className="repo-progress-label text-xs text-slate-500"><span>已使用 {formatBytes(repository.usedBytes)}</span><span>{formatBytes(repository.capacityBytes)} 软配额</span></div>
                     <ProgressBar aria-label={`${repository.name} 使用量`} className="repo-progress" value={repoProgress} color={repoProgress > 70 ? 'warning' : 'accent'}><ProgressBar.Track className="h-1.5 overflow-hidden rounded-full bg-slate-100"><ProgressBar.Fill className="rounded-full transition-[width]" /></ProgressBar.Track></ProgressBar>
+                    {repository.sharedByUserId !== undefined && repository.sharedAccess === 'write' && (
+                      <Button
+                        className="repo-upload-button"
+                        type="button"
+                        variant="outline"
+                        isDisabled={pending}
+                        onPress={() => {
+                          uploadRepositoryId.current = repository.id
+                          fileInput.current?.click()
+                        }}
+                      >
+                        <Upload size={14} />上传到此仓库
+                      </Button>
+                    )}
                   </Card>
                 )
               })}
@@ -1204,7 +1323,7 @@ function App() {
                     }}>
                       <td><div className="file-name-cell"><span className="file-type-icon rounded-lg bg-blue-50 text-blue-700"><FileIcon file={file} /></span><span className="file-name font-medium text-slate-800">{file.name}</span>{file.starred && <Star size={13} className="starred-icon text-amber-500" fill="currentColor" />}</div></td>
                       <td><span className="folder-cell text-slate-600"><Folder size={15} className="text-slate-400" />{file.folder}</span></td>
-                      <td><span className="repo-cell text-slate-600"><GitBranch size={14} className="text-slate-400" />{repositories.find((repo) => repo.id === file.repoId)?.name ?? '已断开'}</span></td>
+                      <td><span className="repo-cell text-slate-600"><GitBranch size={14} className="text-slate-400" />{repositories.find((repo) => repo.id === file.repoId)?.name ?? '已断开'}{file.sharedByLogin && <small className="file-shared-note">来自 @{file.sharedByLogin}</small>}</span></td>
                       <td className="size-cell text-slate-500">{formatBytes(file.sizeBytes)}</td>
                       <td className="modified-cell text-slate-500">{relativeTime(file.modifiedAt)}</td>
                       <td>
@@ -1222,10 +1341,12 @@ function App() {
                                 }
                               }}>
                                 <Dropdown.Item id="download" textValue="下载"><Download size={14} /><Label>下载</Label></Dropdown.Item>
-                                <Dropdown.Item id="share" textValue="生成分享链接"><Share2 size={14} /><Label>生成分享链接</Label></Dropdown.Item>
-                                <Dropdown.Item id="star" textValue={file.starred ? '取消星标' : '添加星标'}><Star size={14} /><Label>{file.starred ? '取消星标' : '添加星标'}</Label></Dropdown.Item>
-                                <Dropdown.Item id="move" textValue="移动到文件夹"><FolderPlus size={14} /><Label>移动到文件夹</Label></Dropdown.Item>
-                                <Dropdown.Item id="delete" textValue="删除文件" variant="danger"><Trash2 size={14} /><Label>删除文件</Label></Dropdown.Item>
+                                {!file.sharedByUserId && <Dropdown.Item id="share" textValue="生成分享链接"><Share2 size={14} /><Label>生成分享链接</Label></Dropdown.Item>}
+                                {(!file.sharedByUserId || file.sharedAccess === 'write') && <>
+                                  <Dropdown.Item id="star" textValue={file.starred ? '取消星标' : '添加星标'}><Star size={14} /><Label>{file.starred ? '取消星标' : '添加星标'}</Label></Dropdown.Item>
+                                  <Dropdown.Item id="move" textValue="移动到文件夹"><FolderPlus size={14} /><Label>移动到文件夹</Label></Dropdown.Item>
+                                  <Dropdown.Item id="delete" textValue="删除文件" variant="danger"><Trash2 size={14} /><Label>删除文件</Label></Dropdown.Item>
+                                </>}
                               </Dropdown.Menu>
                             </Dropdown.Popover>
                           </Dropdown>
@@ -1237,9 +1358,11 @@ function App() {
                     <tr><td colSpan={6} className="empty-files text-sm text-slate-500">
                       <Search size={20} className="text-slate-400" /><span>{files.length === 0 ? '还没有文件' : '没有找到匹配的文件'}</span>
                       {files.length === 0
-                        ? repositories.length === 0
-                          ? <Button variant="ghost" type="button" onPress={() => setModal('repository')}>先连接仓库</Button>
-                          : <Button variant="ghost" type="button" onPress={() => fileInput.current?.click()}>上传第一个文件</Button>
+                        ? !hasOwnedRepository
+                          ? repositories.length === 0
+                            ? <Button variant="ghost" type="button" onPress={() => setModal('repository')}>先连接仓库</Button>
+                            : <span>读写共享仓库可从仓库卡片上传文件</span>
+                          : <Button variant="ghost" type="button" onPress={() => { uploadRepositoryId.current = undefined; fileInput.current?.click() }}>上传第一个文件</Button>
                         : <Button variant="ghost" type="button" onPress={() => setSearch('')}>清除搜索</Button>}
                     </td></tr>
                   )}
@@ -1277,6 +1400,92 @@ function App() {
                     <label className="text-sm font-medium text-slate-700">CloudGitan 软配额（GB）<Input className={ui.input} type="number" min="1" max="1000" required value={repoCapacity} onChange={(event: ChangeEvent<HTMLInputElement>) => setRepoCapacity(Number(event.target.value))} /></label>
                     <div className="modal-note rounded-lg border border-blue-100 bg-blue-50 p-3 text-sm text-blue-900"><ShieldCheck size={15} />仓库需为私有仓库，连接后文件仍由你掌控。</div>
                     <Button variant="primary" className="modal-submit" type="submit" isDisabled={pending}>{pending ? '正在验证仓库…' : <><GitBranch size={16} />连接仓库</>}</Button>
+                  </form>
+                </Modal.Body>
+              </>
+            ) : modal === 'repository-share' ? (
+              <>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><Share2 size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">共享仓库</Modal.Heading>
+                  <p className={ui.muted}>{shareRepository?.owner}/{shareRepository?.name} · 分享码 24 小时内有效；好友链接后将持续可用，直到你撤销共享。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <form onSubmit={createRepositoryShareCode}>
+                    <Select
+                      value={repositorySharePermission}
+                      onChange={(value) => {
+                        if (value === 'read' || value === 'write') setRepositorySharePermission(value)
+                      }}
+                    >
+                      <Label>好友权限</Label>
+                      <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+                      <Select.Popover>
+                        <ListBox>
+                          <ListBox.Item id="read" textValue="只读">只读（浏览和下载）</ListBox.Item>
+                          <ListBox.Item id="write" textValue="读写">读写（可上传、移动和删除文件）</ListBox.Item>
+                        </ListBox>
+                      </Select.Popover>
+                    </Select>
+                    <fieldset className="repository-share-picker">
+                      <legend className="text-sm font-medium text-slate-700">选择共享仓库（最多 20 个）</legend>
+                      {repositories.filter((repository) => repository.sharedByUserId === undefined).map((repository) => (
+                        <label className="repository-share-option" key={repository.id}>
+                          <input
+                            type="checkbox"
+                            checked={selectedShareRepositoryIds.includes(repository.id)}
+                            disabled={pending || repository.id === shareRepository?.id || (
+                              !selectedShareRepositoryIds.includes(repository.id) && selectedShareRepositoryIds.length >= 20
+                            )}
+                            onChange={(event) => setSelectedShareRepositoryIds((current) => event.target.checked
+                              ? [...current, repository.id]
+                              : current.filter((id) => id !== repository.id))}
+                          />
+                          <span><strong>{repository.name}</strong><small>{repository.owner}/{repository.name}</small></span>
+                        </label>
+                      ))}
+                    </fieldset>
+                    <Button variant="primary" className="modal-submit" type="submit" isDisabled={pending || selectedShareRepositoryIds.length === 0}>
+                      {pending ? '正在生成…' : <><KeyRound size={16} />生成 1 天有效分享码</>}
+                    </Button>
+                  </form>
+                  {repositoryShareCode && (
+                    <div className="share-generated">
+                      <label className="text-sm font-medium text-slate-700" htmlFor="repository-share-code">分享码（仅显示一次）</label>
+                      <div className="share-link-row">
+                        <Input className={ui.input} id="repository-share-code" readOnly value={repositoryShareCode} onFocus={(event: FocusEvent<HTMLInputElement>) => event.currentTarget.select()} />
+                        <Button variant="outline" isIconOnly className={ui.iconButton} type="button" aria-label="复制分享码" onPress={() => void navigator.clipboard.writeText(repositoryShareCode).then(() => notify('分享码已复制')).catch(() => notify('无法访问剪贴板，请手动复制'))}><Copy size={15} /></Button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="share-list">
+                    <strong className="text-sm font-medium text-slate-800">共享记录 · {repositoryShareLinks.length}</strong>
+                    {repositoryShareLinks.map((share) => (
+                      <div className="share-list-item rounded-lg border border-slate-200" key={share.id}>
+                        <span className="text-sm text-slate-600">
+                          {share.repositoryNames.join('、')} · {share.permission === 'write' ? '读写' : '只读'} · {share.recipientCount} 位好友使用过 · 分享码
+                          {new Date(share.expiresAt).toLocaleString('zh-CN')} 过期
+                        </span>
+                        <Button variant="ghost" type="button" isDisabled={pending} onPress={() => void revokeRepositoryShareCode(share)}>撤销</Button>
+                      </div>
+                    ))}
+                    {repositoryShareLinks.length === 0 && <span className="share-empty text-sm text-slate-500">尚无共享记录</span>}
+                  </div>
+                </Modal.Body>
+              </>
+            ) : modal === 'repository-link' ? (
+              <>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><KeyRound size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">链接共享仓库</Modal.Heading>
+                  <p className={ui.muted}>输入好友发给你的分享码。码有效期为 1 天，链接后仓库会保留在你的空间，直到主人撤销。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <form onSubmit={redeemRepositoryShareCode}>
+                    <label className="text-sm font-medium text-slate-700">分享码<Input className={ui.input} autoFocus required value={redeemCode} onChange={(event: ChangeEvent<HTMLInputElement>) => setRedeemCode(event.target.value)} placeholder="CG-账户编号-分享密钥" /></label>
+                    <Button variant="primary" className="modal-submit" type="submit" isDisabled={pending || !redeemCode.trim()}>
+                      {pending ? '正在链接…' : <><GitBranch size={16} />链接仓库</>}
+                    </Button>
                   </form>
                 </Modal.Body>
               </>

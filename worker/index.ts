@@ -29,6 +29,8 @@ interface Account {
   files: DriveFile[]
   folders: string[]
   shareLinks?: ShareLink[]
+  repositoryShares?: RepositoryShare[]
+  sharedRepositories?: SharedRepositoryMount[]
 }
 
 interface ShareLink {
@@ -49,6 +51,33 @@ interface StorageRepository {
   addedAt: string
 }
 
+type RepositorySharePermission = 'read' | 'write'
+
+interface RepositoryShare {
+  id: string
+  repositoryIds?: string[]
+  repositoryId?: string
+  codeHash: string
+  permission: RepositorySharePermission
+  createdAt: string
+  expiresAt: string
+  recipientIds: number[]
+}
+
+interface SharedRepositoryMount {
+  ownerId: number
+  repositoryId: string
+  shareId: string
+  linkedAt: string
+}
+
+interface SharedRepositoryAccess {
+  ownerId: number
+  ownerAccount: Account
+  repository: StorageRepository
+  share: RepositoryShare
+}
+
 interface DriveFile {
   id: string
   name: string
@@ -60,6 +89,9 @@ interface DriveFile {
   starred: boolean
   sha: string
   modifiedAt: string
+  sharedByUserId?: number
+  sharedByLogin?: string
+  sharedAccess?: RepositorySharePermission
 }
 
 interface StoredJson<T> {
@@ -407,6 +439,10 @@ async function getGithubToken(account: Account, env: Env): Promise<string> {
 
 function emptyForumData(): ForumData {
   return { posts: [], reports: [], announcement: null }
+}
+
+function repositoryShareIds(share: RepositoryShare): string[] {
+  return share.repositoryIds ?? (share.repositoryId ? [share.repositoryId] : [])
 }
 
 function forumPostResponse(post: ForumPost, userId: number): ForumPostResponse {
@@ -808,6 +844,88 @@ function accountSummary(account: Account) {
   }
 }
 
+async function linkedRepositoryAccesses(
+  env: Env,
+  account: Account,
+  userId: number,
+): Promise<SharedRepositoryAccess[]> {
+  const resolved = await Promise.all((account.sharedRepositories ?? []).map(async (mount) => {
+    if (mount.ownerId === userId) return null
+    const storedOwner = await readControlJson<Account>(env, ACCOUNT_PATH(mount.ownerId))
+    if (!storedOwner) return null
+    const ownerAccount = storedOwner.value
+    const share = (ownerAccount.repositoryShares ?? []).find((item) =>
+      item.id === mount.shareId &&
+      repositoryShareIds(item).includes(mount.repositoryId) &&
+      item.recipientIds.includes(userId),
+    )
+    const repository = ownerAccount.repositories.find((item) => item.id === mount.repositoryId)
+    if (!share || !repository) return null
+    return { ownerId: mount.ownerId, ownerAccount, repository, share }
+  }))
+  return resolved.filter((item): item is SharedRepositoryAccess => item !== null)
+}
+
+async function driveSummary(env: Env, account: Account, userId: number) {
+  const own = accountSummary(account)
+  const sharedAccesses = await linkedRepositoryAccesses(env, account, userId)
+  const sharedRepositories = sharedAccesses.map(({ ownerId, ownerAccount, repository, share }) => ({
+    ...repository,
+    usedBytes: getUsage(ownerAccount, repository.id),
+    remainingBytes: Math.max(0, repository.capacityBytes - getUsage(ownerAccount, repository.id)),
+    sharedByUserId: ownerId,
+    sharedByLogin: ownerAccount.user.login,
+    sharedAccess: share.permission,
+    shareId: share.id,
+  }))
+  const sharedFiles = sharedAccesses.flatMap(({ ownerId, ownerAccount, repository, share }) =>
+    ownerAccount.files
+      .filter((file) => file.repoId === repository.id)
+      .map((file) => ({
+        ...file,
+        sharedByUserId: ownerId,
+        sharedByLogin: ownerAccount.user.login,
+        sharedAccess: share.permission,
+      })),
+  )
+  return {
+    ...own,
+    repositories: [...own.repositories, ...sharedRepositories],
+    files: [...own.files, ...sharedFiles].sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt)),
+    folders: Array.from(new Set([
+      ...own.folders,
+      ...sharedAccesses.flatMap(({ ownerAccount }) => ownerAccount.folders),
+    ])),
+  }
+}
+
+async function accessibleFile(
+  env: Env,
+  account: Account,
+  userId: number,
+  fileId: string,
+): Promise<{ file: DriveFile; ownerId: number; ownerAccount: Account; repository: StorageRepository; permission: RepositorySharePermission | null }> {
+  const ownFile = account.files.find((item) => item.id === fileId)
+  if (ownFile) {
+    const repository = account.repositories.find((item) => item.id === ownFile.repoId)
+    if (!repository) fail(404, '文件所在仓库未连接。')
+    return { file: ownFile, ownerId: userId, ownerAccount: account, repository, permission: null }
+  }
+  for (const access of await linkedRepositoryAccesses(env, account, userId)) {
+    const file = access.ownerAccount.files.find((item) => item.id === fileId && item.repoId === access.repository.id)
+    if (file) {
+      return {
+        file,
+        ownerId: access.ownerId,
+        ownerAccount: access.ownerAccount,
+        repository: access.repository,
+        permission: access.share.permission,
+      }
+    }
+  }
+  fail(404, '文件不存在或共享已撤销。')
+}
+
 async function uploadFile(request: Request, env: Env, userId: number, account: Account): Promise<Response> {
   const maxBytes = Number(env.MAX_FILE_BYTES) || MAX_UPLOAD_FALLBACK
   const contentLength = Number(request.headers.get('Content-Length') ?? 0)
@@ -821,19 +939,32 @@ async function uploadFile(request: Request, env: Env, userId: number, account: A
   const folderValue = form.get('folder')
   const folder = folderValue ? safeFolder(String(folderValue)) : '我的文件'
   const requestedRepoId = form.get('repositoryId')?.toString()
-  const eligible = account.repositories
-    .map((repo) => ({ repo, usedBytes: getUsage(account, repo.id) }))
+  let storageAccount = account
+  let storageOwnerId = userId
+  let candidateRepositories = account.repositories
+  let sharedAccess: SharedRepositoryAccess | undefined
+  if (requestedRepoId && !account.repositories.some((repo) => repo.id === requestedRepoId)) {
+    sharedAccess = (await linkedRepositoryAccesses(env, account, userId))
+      .find((access) => access.repository.id === requestedRepoId)
+    if (!sharedAccess) fail(404, '目标仓库不存在或共享已撤销。')
+    if (sharedAccess.share.permission !== 'write') fail(403, '此共享仓库为只读权限。')
+    storageAccount = sharedAccess.ownerAccount
+    storageOwnerId = sharedAccess.ownerId
+    candidateRepositories = [sharedAccess.repository]
+  }
+  const eligible = candidateRepositories
+    .map((repo) => ({ repo, usedBytes: getUsage(storageAccount, repo.id) }))
     .filter(({ repo, usedBytes }) => (!requestedRepoId || repo.id === requestedRepoId) && repo.capacityBytes - usedBytes >= upload.size)
     .sort((a, b) => b.repo.capacityBytes - b.usedBytes - (a.repo.capacityBytes - a.usedBytes))
   const selected = eligible[0]?.repo
   if (!selected) {
-    if (!account.repositories.length) fail(409, '请先连接一个 GitHub 私有仓库。')
+    if (!candidateRepositories.length) fail(409, '请先连接一个 GitHub 私有仓库。')
     fail(413, '已连接仓库没有足够的 CloudGitan 配额空间，请添加仓库或选择其他仓库。')
   }
 
-  const token = await getGithubToken(account, env)
+  const token = await getGithubToken(storageAccount, env)
   const id = crypto.randomUUID()
-  const path = `cloudgitan/${userId}/${id}/${filename}`
+  const path = `cloudgitan/${storageOwnerId}/${id}/${filename}`
   const content = base64(new Uint8Array(await upload.arrayBuffer()))
   const endpoint = `/repos/${encodeURIComponent(selected.owner)}/${encodeURIComponent(selected.name)}/contents/${encodePath(path)}`
   const response = await githubRequest(token, endpoint, {
@@ -859,7 +990,7 @@ async function uploadFile(request: Request, env: Env, userId: number, account: A
     sha: result.content.sha,
     modifiedAt: new Date().toISOString(),
   }
-  await mutateAccount(env, userId, (current) => {
+  const updatedOwner = await mutateAccount(env, storageOwnerId, (current) => {
     if (!current) fail(401, '账户数据不存在。')
     if (current.files.some((file) => file.id === id)) return current
     return {
@@ -868,7 +999,12 @@ async function uploadFile(request: Request, env: Env, userId: number, account: A
       files: [item, ...current.files],
     }
   })
-  return json({ file: item }, 201)
+  const savedFile = updatedOwner.files.find((file) => file.id === id) ?? item
+  return json({
+    file: sharedAccess
+      ? { ...savedFile, sharedByUserId: storageOwnerId, sharedByLogin: storageAccount.user.login, sharedAccess: sharedAccess.share.permission }
+      : savedFile,
+  }, 201)
 }
 
 async function deleteGithubFile(token: string, repository: StorageRepository, file: DriveFile): Promise<void> {
@@ -1177,14 +1313,195 @@ async function api(request: Request, env: Env): Promise<Response> {
     return json({ reports: data.reports })
   }
 
-  if (path === '/api/me' && method === 'GET') return json(accountSummary(account))
+  if (path === '/api/me' && method === 'GET') return json(await driveSummary(env, account, userId))
   if (path === '/api/repos' && method === 'GET') return json({ repositories: repositorySummary(account) })
   if (path === '/api/repos' && method === 'POST') return addRepository(request, env, userId, account)
+  const repositorySharesMatch = path.match(/^\/api\/repos\/([^/]+)\/shares(?:\/([^/]+))?$/)
+  if (repositorySharesMatch) {
+    const repositoryId = decodeURIComponent(repositorySharesMatch[1])
+    const repository = account.repositories.find((item) => item.id === repositoryId)
+    if (!repository) fail(404, '只能共享自己连接的仓库。')
+    if (!repositorySharesMatch[2] && method === 'GET') {
+      return json({
+        shares: (account.repositoryShares ?? [])
+          .filter((share) => repositoryShareIds(share).includes(repositoryId))
+          .map((share) => ({
+            id: share.id,
+            permission: share.permission,
+            createdAt: share.createdAt,
+            expiresAt: share.expiresAt,
+            recipientCount: share.recipientIds.length,
+            repositoryNames: repositoryShareIds(share)
+              .map((id) => account.repositories.find((item) => item.id === id)?.name)
+              .filter((name): name is string => Boolean(name)),
+          })),
+      })
+    }
+    if (!repositorySharesMatch[2] && method === 'POST') {
+      const body = await request.json() as { permission?: unknown; repositoryIds?: unknown }
+      if (body.permission !== 'read' && body.permission !== 'write') fail(400, '请选择只读或读写权限。')
+      const repositoryIds = Array.isArray(body.repositoryIds) && body.repositoryIds.every((id) => typeof id === 'string')
+        ? Array.from(new Set(body.repositoryIds))
+        : [repositoryId]
+      if (
+        repositoryIds.length < 1 ||
+        repositoryIds.length > 20 ||
+        !repositoryIds.includes(repositoryId) ||
+        repositoryIds.some((id) => !account.repositories.some((item) => item.id === id))
+      ) fail(400, '请选择 1 到 20 个自己连接的仓库。')
+      const token = newShareToken()
+      const code = `CG-${userId}-${token}`
+      const now = new Date()
+      const share: RepositoryShare = {
+        id: crypto.randomUUID(),
+        repositoryIds,
+        codeHash: await hashShareToken(code),
+        permission: body.permission,
+        createdAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + 86_400_000).toISOString(),
+        recipientIds: [],
+      }
+      const updated = await mutateAccount(env, userId, (current) => {
+        if (!current) fail(401, '账户数据不存在。')
+        if (repositoryIds.some((id) => !current.repositories.some((item) => item.id === id))) {
+          fail(409, '仓库列表已变化，请刷新后重试。')
+        }
+        const activeShares = (current.repositoryShares ?? []).filter((item) => Date.parse(item.expiresAt) > Date.now())
+        if (activeShares.length >= 50) fail(409, '当前最多保留 50 个未过期的分享码。')
+        return { ...current, repositoryShares: [...(current.repositoryShares ?? []), share] }
+      })
+      return json({
+        share: {
+          id: share.id,
+          permission: share.permission,
+          createdAt: share.createdAt,
+          expiresAt: share.expiresAt,
+          recipientCount: 0,
+          repositoryNames: repositoryIds
+            .map((id) => account.repositories.find((item) => item.id === id)?.name)
+            .filter((name): name is string => Boolean(name)),
+        },
+        code,
+        shares: (updated.repositoryShares ?? [])
+          .filter((item) => repositoryShareIds(item).includes(repositoryId))
+          .map((item) => ({
+            id: item.id,
+            permission: item.permission,
+            createdAt: item.createdAt,
+            expiresAt: item.expiresAt,
+            recipientCount: item.recipientIds.length,
+            repositoryNames: repositoryShareIds(item)
+              .map((id) => updated.repositories.find((repo) => repo.id === id)?.name)
+              .filter((name): name is string => Boolean(name)),
+          })),
+      }, 201)
+    }
+    if (repositorySharesMatch[2] && method === 'DELETE') {
+      const shareId = decodeURIComponent(repositorySharesMatch[2])
+      account = await mutateAccount(env, userId, (current) => {
+        if (!current) fail(401, '账户数据不存在。')
+        return {
+          ...current,
+          repositoryShares: (current.repositoryShares ?? []).filter((share) =>
+            !repositoryShareIds(share).includes(repositoryId) || share.id !== shareId,
+          ),
+        }
+      })
+      return json({
+        ok: true,
+        shares: (account.repositoryShares ?? [])
+          .filter((item) => repositoryShareIds(item).includes(repositoryId))
+          .map((item) => ({
+            id: item.id,
+            permission: item.permission,
+            createdAt: item.createdAt,
+            expiresAt: item.expiresAt,
+            recipientCount: item.recipientIds.length,
+            repositoryNames: repositoryShareIds(item)
+              .map((id) => account.repositories.find((repo) => repo.id === id)?.name)
+              .filter((name): name is string => Boolean(name)),
+          })),
+      })
+    }
+  }
+  if (path === '/api/shared-repositories' && method === 'POST') {
+    const body = await request.json() as { code?: string }
+    const code = body.code?.trim() ?? ''
+    const match = code.match(/^CG-(\d+)-([A-Za-z0-9_-]{32,})$/)
+    if (!match) fail(400, '分享码格式无效。')
+    const ownerId = Number(match[1])
+    if (!Number.isSafeInteger(ownerId) || ownerId === userId) fail(400, '不能链接自己的分享仓库。')
+    const storedOwner = await readControlJson<Account>(env, ACCOUNT_PATH(ownerId))
+    const tokenHash = await hashShareToken(code)
+    const share = storedOwner?.value.repositoryShares?.find((item) =>
+      sameSecret(item.codeHash, tokenHash) && Date.parse(item.expiresAt) > Date.now(),
+    )
+    const repositoryIds = share
+      ? repositoryShareIds(share).filter((id) => storedOwner?.value.repositories.some((repo) => repo.id === id))
+      : []
+    if (!storedOwner || !share || repositoryIds.length === 0) {
+      fail(404, '分享码无效或已过期。')
+    }
+    await mutateAccount(env, ownerId, (current) => {
+      if (!current) fail(404, '分享码无效或已过期。')
+      const currentShare = (current.repositoryShares ?? []).find((item) => item.id === share.id)
+      if (!currentShare || Date.parse(currentShare.expiresAt) <= Date.now()) fail(404, '分享码无效或已过期。')
+      if (!repositoryShareIds(currentShare).some((id) => repositoryIds.includes(id))) fail(404, '分享码无效或已过期。')
+      if (currentShare.recipientIds.includes(userId)) return current
+      if (currentShare.recipientIds.length >= 100) fail(409, '此分享码已达到 100 位好友的链接上限。')
+      return {
+        ...current,
+        repositoryShares: (current.repositoryShares ?? []).map((item) => item.id === share.id
+          ? { ...item, recipientIds: [...item.recipientIds, userId] }
+          : item),
+      }
+    })
+    account = await mutateAccount(env, userId, (current) => {
+      if (!current) fail(401, '账户数据不存在。')
+      const currentMounts = current.sharedRepositories ?? []
+      const desiredMounts = repositoryIds.map((repositoryId) => ({
+        ownerId,
+        repositoryId,
+        shareId: share.id,
+        linkedAt: new Date().toISOString(),
+      }))
+      if (repositoryIds.every((repositoryId) => currentMounts.some((mount) =>
+        mount.ownerId === ownerId && mount.repositoryId === repositoryId && mount.shareId === share.id,
+      ))) return current
+      return {
+        ...current,
+        sharedRepositories: [
+          ...currentMounts.filter((mount) =>
+            mount.ownerId !== ownerId || !repositoryIds.includes(mount.repositoryId),
+          ),
+          ...desiredMounts,
+        ],
+      }
+    })
+    return json(await driveSummary(env, account, userId), 201)
+  }
+  const unlinkSharedRepositoryMatch = path.match(/^\/api\/shared-repositories\/(\d+)\/([^/]+)\/([^/]+)$/)
+  if (unlinkSharedRepositoryMatch && method === 'DELETE') {
+    const ownerId = Number(unlinkSharedRepositoryMatch[1])
+    const repositoryId = decodeURIComponent(unlinkSharedRepositoryMatch[2])
+    const shareId = decodeURIComponent(unlinkSharedRepositoryMatch[3])
+    account = await mutateAccount(env, userId, (current) => {
+      if (!current) fail(401, '账户数据不存在。')
+      return {
+        ...current,
+        sharedRepositories: (current.sharedRepositories ?? []).filter((mount) =>
+          mount.ownerId !== ownerId || mount.shareId !== shareId || mount.repositoryId !== repositoryId,
+        ),
+      }
+    })
+    return json(await driveSummary(env, account, userId))
+  }
   if (path === '/api/files' && method === 'GET') {
     const query = url.searchParams.get('q')?.trim().toLowerCase()
     const folder = url.searchParams.get('folder')
     const starred = url.searchParams.get('starred') === 'true'
-    const files = account.files.filter((file) =>
+    const snapshot = await driveSummary(env, account, userId)
+    const files = snapshot.files.filter((file) =>
       (!query || file.name.toLowerCase().includes(query)) &&
       (!folder || file.folder === folder) &&
       (!starred || file.starred),
@@ -1216,7 +1533,14 @@ async function api(request: Request, env: Env): Promise<Response> {
     if (account.files.some((file) => file.repoId === id)) fail(409, '仓库中还有文件，请先删除或迁移文件。')
     account = await mutateAccount(env, userId, (current) => {
       if (!current) fail(401, '账户数据不存在。')
-      return { ...current, repositories: current.repositories.filter((repo) => repo.id !== id) }
+      return {
+        ...current,
+        repositories: current.repositories.filter((repo) => repo.id !== id),
+        repositoryShares: (current.repositoryShares ?? []).flatMap((share) => {
+          const repositoryIds = repositoryShareIds(share).filter((repositoryId) => repositoryId !== id)
+          return repositoryIds.length ? [{ ...share, repositoryIds, repositoryId: undefined }] : []
+        }),
+      }
     })
     return json({ repositories: repositorySummary(account) })
   }
@@ -1279,11 +1603,10 @@ async function api(request: Request, env: Env): Promise<Response> {
   if (fileMatch) {
     const fileId = decodeURIComponent(fileMatch[1])
     const action = fileMatch[2]
-    const file = lookupFile(account, fileId)
+    const access = await accessibleFile(env, account, userId, fileId)
+    const { file, ownerId, ownerAccount, repository, permission } = access
     if (action === 'content' && method === 'GET') {
-      const repository = account.repositories.find((repo) => repo.id === file.repoId)
-      if (!repository) fail(404, '文件所在仓库未连接。')
-      const token = await getGithubToken(account, env)
+      const token = await getGithubToken(ownerAccount, env)
       const response = await githubRequest(token, `/repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.name)}/contents/${encodePath(file.path)}?ref=${encodeURIComponent(repository.branch)}`, {
         headers: { Accept: 'application/vnd.github.raw' },
       })
@@ -1296,16 +1619,18 @@ async function api(request: Request, env: Env): Promise<Response> {
       return new Response(response.body, { status: 200, headers })
     }
     if (action === 'star' && method === 'POST') {
-      account = await mutateAccount(env, userId, (current) => {
+      if (permission === 'read') fail(403, '此共享仓库为只读权限。')
+      await mutateAccount(env, ownerId, (current) => {
         if (!current) fail(401, '账户数据不存在。')
         return { ...current, files: current.files.map((item) => item.id === fileId ? { ...item, starred: !item.starred } : item) }
       })
-      return json({ files: account.files })
+      return json({ files: (await driveSummary(env, await loadAccount(env, userId), userId)).files })
     }
     if (!action && method === 'PATCH') {
+      if (permission === 'read') fail(403, '此共享仓库为只读权限。')
       const body = await request.json() as { folder?: string }
       const folder = safeFolder(body.folder ?? '')
-      account = await mutateAccount(env, userId, (current) => {
+      await mutateAccount(env, ownerId, (current) => {
         if (!current) fail(401, '账户数据不存在。')
         if (!current.folders.includes(folder)) fail(404, '目标文件夹不存在。')
         return {
@@ -1313,13 +1638,12 @@ async function api(request: Request, env: Env): Promise<Response> {
           files: current.files.map((item) => item.id === fileId ? { ...item, folder, modifiedAt: new Date().toISOString() } : item),
         }
       })
-      return json({ files: account.files })
+      return json({ files: (await driveSummary(env, await loadAccount(env, userId), userId)).files })
     }
     if (!action && method === 'DELETE') {
-      const repository = account.repositories.find((repo) => repo.id === file.repoId)
-      if (!repository) fail(404, '文件所在仓库未连接。')
-      await deleteGithubFile(await getGithubToken(account, env), repository, file)
-      account = await mutateAccount(env, userId, (current) => {
+      if (permission === 'read') fail(403, '此共享仓库为只读权限。')
+      await deleteGithubFile(await getGithubToken(ownerAccount, env), repository, file)
+      await mutateAccount(env, ownerId, (current) => {
         if (!current) fail(401, '账户数据不存在。')
         return {
           ...current,
@@ -1327,7 +1651,7 @@ async function api(request: Request, env: Env): Promise<Response> {
           shareLinks: (current.shareLinks ?? []).filter((share) => share.fileId !== fileId),
         }
       })
-      return json({ files: account.files })
+      return json({ files: (await driveSummary(env, await loadAccount(env, userId), userId)).files })
     }
   }
 

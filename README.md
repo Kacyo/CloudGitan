@@ -6,6 +6,8 @@ The first GitHub account to complete sign-in is the administrator. Later account
 
 The experimental forum is disabled by default and can only be enabled by an administrator. The administrator chooses either the private control repository or a separate writable private GitHub repository for forum data. Signed-in users can create posts, reply, mention members with `@login`, like or dislike posts, and report posts; each user can keep one vote per post and change or remove it. Administrators can review reports, delete posts or replies, and pin or unpin posts. Administrator badges appear beside their names. Administrators can publish or remove a site-wide announcement independently of the forum toggle.
 
+Users can share one of their connected private repositories by generating a code valid for 24 hours. The owner chooses read-only or read-write access. A friend who links it with the code keeps access until the owner revokes that share or the repository is disconnected; read-write access allows uploading, moving, and deleting files in the shared repository.
+
 ## Requirements
 
 - Node.js 20.19+ or 22.12+

@@ -19,6 +19,21 @@ export interface StorageRepository {
   remainingBytes: number
   private: boolean
   addedAt: string
+  sharedByUserId?: number
+  sharedByLogin?: string
+  sharedAccess?: SharedRepositoryPermission
+  shareId?: string
+}
+
+export type SharedRepositoryPermission = 'read' | 'write'
+
+export interface RepositoryShare {
+  id: string
+  permission: SharedRepositoryPermission
+  createdAt: string
+  expiresAt: string
+  recipientCount: number
+  repositoryNames: string[]
 }
 
 export interface DriveFile {
@@ -32,6 +47,9 @@ export interface DriveFile {
   starred: boolean
   sha: string
   modifiedAt: string
+  sharedByUserId?: number
+  sharedByLogin?: string
+  sharedAccess?: SharedRepositoryPermission
 }
 
 export interface DriveSnapshot {
@@ -160,6 +178,36 @@ export function addRepository(owner: string, name: string, capacityGb: number): 
 
 export function removeRepository(id: string): Promise<{ repositories: StorageRepository[] }> {
   return request(`/api/repos/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export function getRepositoryShares(repositoryId: string): Promise<{ shares: RepositoryShare[] }> {
+  return request(`/api/repos/${encodeURIComponent(repositoryId)}/shares`)
+}
+
+export function createRepositoryShare(
+  repositoryId: string,
+  repositoryIds: string[],
+  permission: SharedRepositoryPermission,
+): Promise<{ code: string; share: RepositoryShare; shares: RepositoryShare[] }> {
+  return request(`/api/repos/${encodeURIComponent(repositoryId)}/shares`, {
+    method: 'POST',
+    body: JSON.stringify({ permission, repositoryIds }),
+  })
+}
+
+export function revokeRepositoryShare(repositoryId: string, shareId: string): Promise<{ ok: boolean; shares: RepositoryShare[] }> {
+  return request(`/api/repos/${encodeURIComponent(repositoryId)}/shares/${encodeURIComponent(shareId)}`, { method: 'DELETE' })
+}
+
+export function redeemSharedRepository(code: string): Promise<DriveSnapshot> {
+  return request('/api/shared-repositories', {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  })
+}
+
+export function unlinkSharedRepository(ownerId: number, repositoryId: string, shareId: string): Promise<DriveSnapshot> {
+  return request(`/api/shared-repositories/${ownerId}/${encodeURIComponent(repositoryId)}/${encodeURIComponent(shareId)}`, { method: 'DELETE' })
 }
 
 export function uploadFile(
