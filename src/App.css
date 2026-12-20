@@ -97,6 +97,15 @@ h1, h2, p { margin: 0; }
 .share-link-row input { min-width: 0; flex: 1; }
 .share-list { display: grid; gap: 7px; margin-top: 17px; }
 .share-list-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; }
+.forum-page { max-width: 900px; margin-inline: auto; }
+.forum-form { display: grid; gap: 12px; margin-top: 14px; }
+.forum-textarea { width: 100%; min-height: 100px; resize: vertical; border: 1px solid #cbd5e1; border-radius: 8px; background: white; padding: 10px 12px; color: #0f172a; font: inherit; font-size: 14px; line-height: 1.5; }
+.forum-textarea:focus { outline: 2px solid #93c5fd; outline-offset: 1px; }
+.forum-post-list { display: grid; gap: 12px; }
+.forum-post-author { display: flex; align-items: center; gap: 10px; }
+.forum-post-content { overflow-wrap: anywhere; line-height: 1.65; }
+.forum-empty { min-height: 130px; }
+.forum-report { overflow-wrap: anywhere; }
 .admin-users-list { display: grid; max-height: 330px; gap: 8px; overflow-y: auto; margin-top: 17px; }
 .admin-user-row { display: flex; align-items: center; gap: 9px; padding: 9px; }
 .admin-user-row img, .admin-user-initial { width: 32px; height: 32px; flex: 0 0 auto; }

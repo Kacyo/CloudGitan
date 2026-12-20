@@ -72,6 +72,56 @@ interface BootstrapRecord {
   createdAt: string
 }
 
+interface ForumConfig {
+  enabled: boolean
+  repositoryMode: 'control' | 'separate'
+  owner: string
+  name: string
+  branch: string
+  announcement?: ForumAnnouncement | null
+}
+
+interface ForumPost {
+  id: string
+  authorId: number
+  authorLogin: string
+  authorName: string
+  authorAvatarUrl: string
+  title: string
+  content: string
+  createdAt: string
+}
+
+interface ForumReport {
+  id: string
+  postId: string
+  postTitle: string
+  reporterId: number
+  reporterLogin: string
+  reason: string
+  createdAt: string
+}
+
+interface ForumAnnouncement {
+  title: string
+  content: string
+  updatedAt: string
+  updatedBy: string
+}
+
+interface ForumData {
+  posts: ForumPost[]
+  reports: ForumReport[]
+  announcement: ForumAnnouncement | null
+}
+
+interface StoredForumData extends StoredJson<ForumData> {
+  repoOwner: string
+  repoName: string
+  branch: string
+  token: string
+}
+
 class ApiError extends Error {
   readonly status: number
 
@@ -85,6 +135,8 @@ class ApiError extends Error {
 const API_ROOT = 'https://api.github.com'
 const ACCOUNT_PATH = (id: number) => `accounts/${id}.json`
 const BOOTSTRAP_PATH = 'system/bootstrap.json'
+const FORUM_CONFIG_PATH = 'system/forum-config.json'
+const FORUM_DATA_PATH = 'forum/data.json'
 const MAX_UPLOAD_FALLBACK = 100 * 1024 * 1024
 const DEFAULT_REPOSITORY_LIMIT_GB = 50
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14
@@ -205,7 +257,7 @@ async function decryptToken(value: string, env: Env): Promise<string> {
   }
 }
 
-async function githubRequest(token: string, path: string, init: RequestInit = {}): Promise<Response> {
+async function githubFetch(token: string, path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers)
   headers.set('Authorization', `Bearer ${token}`)
   headers.set('Accept', headers.get('Accept') ?? 'application/vnd.github+json')
@@ -214,22 +266,30 @@ async function githubRequest(token: string, path: string, init: RequestInit = {}
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const response = await fetch(`${API_ROOT}${path}`, { ...init, headers })
     if (response.ok) return response
-    const raw = await response.text()
     if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < 2) {
+      await response.body?.cancel()
       await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)))
       continue
     }
-    let message = `GitHub API 请求失败（${response.status}）`
-    try {
-      const result = JSON.parse(raw) as { message?: string }
-      if (result.message) message = result.message
-    } catch {
-      // Keep the status-based message for non-JSON GitHub responses.
-    }
-    console.error('GitHub API request failed', response.status, path, raw.slice(0, 500))
-    throw new ApiError(response.status === 401 ? 401 : response.status === 404 ? 404 : 502, message)
+    return response
   }
   throw new ApiError(502, 'GitHub API 请求失败，请稍后重试。')
+}
+
+async function githubRequest(token: string, path: string, init: RequestInit = {}): Promise<Response> {
+  const response = await githubFetch(token, path, init)
+  if (response.ok) return response
+  const raw = await response.text()
+  let message = `GitHub API 请求失败（${response.status}）`
+  try {
+    const result = JSON.parse(raw) as { message?: string }
+    if (result.message) message = result.message
+  } catch {
+    // Keep the status-based message for non-JSON GitHub responses.
+  }
+  console.error('GitHub API request failed', response.status, path, raw.slice(0, 500))
+  if (response.status === 401) throw new ApiError(401, 'GitHub 授权已失效，请退出登录后重新授权。')
+  throw new ApiError(response.status === 404 ? 404 : 502, message)
 }
 
 function controlUrl(env: Env, path: string, branch = env.GITHUB_CONTROL_BRANCH): string {
@@ -320,6 +380,161 @@ async function loadAccount(env: Env, userId: number): Promise<Account> {
 
 async function getGithubToken(account: Account, env: Env): Promise<string> {
   return decryptToken(account.encryptedToken, env)
+}
+
+function emptyForumData(): ForumData {
+  return { posts: [], reports: [], announcement: null }
+}
+
+async function loadForumConfig(env: Env): Promise<StoredJson<ForumConfig>> {
+  const stored = await readControlJson<ForumConfig>(env, FORUM_CONFIG_PATH)
+  return stored ?? {
+    value: {
+      enabled: false,
+      repositoryMode: 'control',
+      owner: env.GITHUB_CONTROL_OWNER,
+      name: env.GITHUB_CONTROL_REPO,
+      branch: env.GITHUB_CONTROL_BRANCH,
+    },
+    sha: '',
+  }
+}
+
+async function forumRepositoryToken(env: Env, config: ForumConfig): Promise<string> {
+  if (config.repositoryMode === 'control') return env.GITHUB_CONTROL_TOKEN
+  const bootstrap = await readControlJson<BootstrapRecord>(env, BOOTSTRAP_PATH)
+  if (!bootstrap) fail(503, '论坛管理员尚未初始化。')
+  const adminAccount = await loadAccount(env, bootstrap.value.adminId)
+  if (adminAccount.user.role !== 'admin') fail(500, '论坛管理员账户配置无效。')
+  return getGithubToken(adminAccount, env)
+}
+
+async function readForumData(env: Env, config: ForumConfig): Promise<StoredForumData> {
+  const token = await forumRepositoryToken(env, config)
+  const owner = config.repositoryMode === 'control' ? env.GITHUB_CONTROL_OWNER : config.owner
+  const name = config.repositoryMode === 'control' ? env.GITHUB_CONTROL_REPO : config.name
+  const branch = config.repositoryMode === 'control' ? env.GITHUB_CONTROL_BRANCH : config.branch
+  const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/contents/${encodePath(FORUM_DATA_PATH)}?ref=${encodeURIComponent(branch)}`
+  const response = await githubFetch(token, path)
+  if (response.status === 404) {
+    return { value: emptyForumData(), sha: '', repoOwner: owner, repoName: name, branch, token }
+  }
+  if (!response.ok) {
+    const raw = await response.text()
+    let message = `GitHub 论坛数据读取失败（${response.status}）`
+    try {
+      const result = JSON.parse(raw) as { message?: string }
+      if (result.message) message = result.message
+    } catch {
+      // Keep the status-based message for non-JSON GitHub responses.
+    }
+    console.error('Forum data read failed', response.status, owner, name, raw.slice(0, 500))
+    if (response.status === 401) fail(401, '论坛仓库授权已失效，请管理员重新登录 GitHub。')
+    fail(502, message)
+  }
+  const result = await response.json() as { content?: string; sha?: string }
+  if (!result.content || !result.sha) fail(502, '论坛仓库返回的数据不完整。')
+  return {
+    value: decodeJson<ForumData>(result.content),
+    sha: result.sha,
+    repoOwner: owner,
+    repoName: name,
+    branch,
+    token,
+  }
+}
+
+async function writeForumData(stored: StoredForumData, value: ForumData): Promise<Response> {
+  const endpoint = `/repos/${encodeURIComponent(stored.repoOwner)}/${encodeURIComponent(stored.repoName)}/contents/${encodePath(FORUM_DATA_PATH)}`
+  return githubFetch(stored.token, endpoint, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: 'CloudGitan: update forum data',
+      content: encodeJson(value),
+      branch: stored.branch,
+      ...(stored.sha ? { sha: stored.sha } : {}),
+    }),
+  })
+}
+
+async function mutateForumData(env: Env, config: ForumConfig, update: (data: ForumData) => ForumData): Promise<ForumData> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const stored = await readForumData(env, config)
+    const data = update(stored.value)
+    const response = await writeForumData(stored, data)
+    if (response.ok) return data
+    const raw = await response.text()
+    if (response.status === 409 || response.status === 422) continue
+    console.error('Forum data write failed', response.status, stored.repoOwner, stored.repoName, raw.slice(0, 500))
+    if (response.status === 401) fail(401, '论坛仓库授权已失效，请管理员重新登录 GitHub。')
+    let message = `GitHub 论坛数据保存失败（${response.status}）`
+    try {
+      const result = JSON.parse(raw) as { message?: string }
+      if (result.message) message = result.message
+    } catch {
+      // Keep the status-based message for non-JSON GitHub responses.
+    }
+    fail(502, message)
+  }
+  fail(409, '论坛数据正被其他请求更新，请重试。')
+}
+
+async function updateForumConfig(env: Env, userId: number, body: {
+  enabled?: boolean
+  repositoryMode?: string
+  owner?: string
+  name?: string
+}): Promise<ForumConfig> {
+  if (typeof body.enabled !== 'boolean') fail(400, '请指定是否开启论坛。')
+  if (body.repositoryMode !== 'control' && body.repositoryMode !== 'separate') fail(400, '无效的论坛仓库模式。')
+  const account = await loadAccount(env, userId)
+  let config: ForumConfig
+  if (body.repositoryMode === 'control') {
+    config = {
+      enabled: body.enabled,
+      repositoryMode: 'control',
+      owner: env.GITHUB_CONTROL_OWNER,
+      name: env.GITHUB_CONTROL_REPO,
+      branch: env.GITHUB_CONTROL_BRANCH,
+    }
+  } else if (!body.enabled) {
+    const owner = body.owner?.trim()
+    const name = body.name?.trim()
+    if (!owner || !name || !/^[A-Za-z0-9-]+$/.test(owner) || !/^[A-Za-z0-9._-]+$/.test(name)) {
+      fail(400, '请填写有效的论坛仓库所有者和名称。')
+    }
+    config = { enabled: false, repositoryMode: 'separate', owner, name, branch: '' }
+  } else {
+    const owner = body.owner?.trim()
+    const name = body.name?.trim()
+    if (!owner || !name || !/^[A-Za-z0-9-]+$/.test(owner) || !/^[A-Za-z0-9._-]+$/.test(name)) {
+      fail(400, '请填写有效的论坛仓库所有者和名称。')
+    }
+    const repository = await githubRepo(await getGithubToken(account, env), owner, name)
+    if (!repository.private) fail(400, '论坛仓库必须为私有仓库。')
+    if (!repository.permissions?.push) fail(403, '管理员没有论坛仓库的写入权限。')
+    if (!repository.default_branch) fail(400, '请先初始化论坛仓库并创建默认分支。')
+    config = {
+      enabled: body.enabled,
+      repositoryMode: 'separate',
+      owner,
+      name,
+      branch: repository.default_branch,
+    }
+  }
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const stored = await readControlJson<ForumConfig>(env, FORUM_CONFIG_PATH)
+    const nextConfig = { ...config, announcement: stored?.value.announcement ?? null }
+    const response = await writeControlJson(env, FORUM_CONFIG_PATH, nextConfig, stored?.sha)
+    if (response.ok) return nextConfig
+    const raw = await response.text()
+    if (response.status === 409 || response.status === 422) continue
+    console.error('Forum config write failed', response.status, raw.slice(0, 500))
+    fail(502, '无法保存论坛配置，请检查控制仓库写入权限。')
+  }
+  fail(409, '论坛配置正被其他请求更新，请重试。')
 }
 
 function getUsage(account: Account, repoId: string): number {
@@ -684,6 +899,128 @@ async function api(request: Request, env: Env): Promise<Response> {
 
   const userId = await sessionUserId(request, env)
   let account = await loadAccount(env, userId)
+
+  if (path === '/api/forum' && method === 'GET') {
+    const config = (await loadForumConfig(env)).value
+    if (!config.enabled) return json({ enabled: false, posts: [], reports: [], announcement: config.announcement ?? null })
+    const data = (await readForumData(env, config)).value
+    return json({
+      enabled: true,
+      posts: data.posts.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      reports: account.user.role === 'admin' ? data.reports.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)) : [],
+      announcement: config.announcement ?? data.announcement,
+    })
+  }
+  if (path === '/api/admin/forum/config' && method === 'GET') {
+    if (account.user.role !== 'admin') fail(403, '只有管理员可以设置论坛。')
+    return json({ config: (await loadForumConfig(env)).value })
+  }
+  if (path === '/api/admin/forum/config' && method === 'PUT') {
+    if (account.user.role !== 'admin') fail(403, '只有管理员可以设置论坛。')
+    const body = await request.json() as { enabled?: boolean; repositoryMode?: string; owner?: string; name?: string }
+    return json({ config: await updateForumConfig(env, userId, body) })
+  }
+  if (path === '/api/admin/forum/announcement' && method === 'PUT') {
+    if (account.user.role !== 'admin') fail(403, '只有管理员可以发布公告。')
+    const body = await request.json() as { title?: string; content?: string; clear?: boolean }
+    let announcement: ForumAnnouncement | null = null
+    if (!body.clear) {
+      const title = body.title?.trim()
+      const content = body.content?.trim()
+      if (!title || title.length > 120) fail(400, '公告标题需为 1 到 120 个字符。')
+      if (!content || content.length > 5000) fail(400, '公告内容需为 1 到 5000 个字符。')
+      announcement = { title, content, updatedAt: new Date().toISOString(), updatedBy: account.user.login }
+    }
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const stored = await readControlJson<ForumConfig>(env, FORUM_CONFIG_PATH)
+      const current = stored?.value ?? (await loadForumConfig(env)).value
+      const nextConfig = { ...current, announcement }
+      const response = await writeControlJson(env, FORUM_CONFIG_PATH, nextConfig, stored?.sha)
+      if (response.ok) return json({ announcement })
+      const raw = await response.text()
+      if (response.status === 409 || response.status === 422) continue
+      console.error('Forum announcement update failed', response.status, raw.slice(0, 500))
+      fail(502, '无法保存管理员公告，请检查控制仓库写入权限。')
+    }
+    fail(409, '论坛设置正被其他请求更新，请重试。')
+  }
+  if (path === '/api/forum/posts' && method === 'POST') {
+    const config = (await loadForumConfig(env)).value
+    if (!config.enabled) fail(404, '实验性论坛尚未开启。')
+    const body = await request.json() as { title?: string; content?: string }
+    const title = body.title?.trim()
+    const content = body.content?.trim()
+    if (!title || title.length > 120) fail(400, '帖子标题需为 1 到 120 个字符。')
+    if (!content || content.length > 15000) fail(400, '帖子内容需为 1 到 15000 个字符。')
+    const post: ForumPost = {
+      id: crypto.randomUUID(),
+      authorId: account.user.id,
+      authorLogin: account.user.login,
+      authorName: account.user.name || account.user.login,
+      authorAvatarUrl: account.user.avatarUrl,
+      title,
+      content,
+      createdAt: new Date().toISOString(),
+    }
+    const data = await mutateForumData(env, config, (current) => {
+      if (current.posts.length >= 1000) fail(409, '论坛帖子数量已达到上限。')
+      return { ...current, posts: [post, ...current.posts] }
+    })
+    return json({ post, posts: data.posts }, 201)
+  }
+  const forumReportMatch = path.match(/^\/api\/forum\/posts\/([^/]+)\/reports$/)
+  if (forumReportMatch && method === 'POST') {
+    const config = (await loadForumConfig(env)).value
+    if (!config.enabled) fail(404, '实验性论坛尚未开启。')
+    const postId = decodeURIComponent(forumReportMatch[1])
+    const body = await request.json() as { reason?: string }
+    const reason = body.reason?.trim()
+    if (!reason || reason.length > 1000) fail(400, '举报原因需为 1 到 1000 个字符。')
+    await mutateForumData(env, config, (current) => {
+      const post = current.posts.find((item) => item.id === postId)
+      if (!post) fail(404, '帖子不存在或已删除。')
+      if (current.reports.some((report) => report.postId === postId && report.reporterId === userId)) {
+        fail(409, '你已举报过这篇帖子。')
+      }
+      if (current.reports.length >= 5000) fail(409, '待处理举报数量已达到上限。')
+      return {
+        ...current,
+        reports: [...current.reports, {
+          id: crypto.randomUUID(),
+          postId,
+          postTitle: post.title,
+          reporterId: account.user.id,
+          reporterLogin: account.user.login,
+          reason,
+          createdAt: new Date().toISOString(),
+        }],
+      }
+    })
+    return json({ reported: true }, 201)
+  }
+  const adminForumPostMatch = path.match(/^\/api\/admin\/forum\/posts\/([^/]+)$/)
+  if (adminForumPostMatch && method === 'DELETE') {
+    if (account.user.role !== 'admin') fail(403, '只有管理员可以删除帖子。')
+    const config = (await loadForumConfig(env)).value
+    const postId = decodeURIComponent(adminForumPostMatch[1])
+    const data = await mutateForumData(env, config, (current) => ({
+      ...current,
+      posts: current.posts.filter((post) => post.id !== postId),
+      reports: current.reports.filter((report) => report.postId !== postId),
+    }))
+    return json({ posts: data.posts, reports: data.reports })
+  }
+  const adminForumReportMatch = path.match(/^\/api\/admin\/forum\/reports\/([^/]+)$/)
+  if (adminForumReportMatch && method === 'DELETE') {
+    if (account.user.role !== 'admin') fail(403, '只有管理员可以处理举报。')
+    const config = (await loadForumConfig(env)).value
+    const reportId = decodeURIComponent(adminForumReportMatch[1])
+    const data = await mutateForumData(env, config, (current) => ({
+      ...current,
+      reports: current.reports.filter((report) => report.id !== reportId),
+    }))
+    return json({ reports: data.reports })
+  }
 
   if (path === '/api/me' && method === 'GET') return json(accountSummary(account))
   if (path === '/api/repos' && method === 'GET') return json({ repositories: repositorySummary(account) })

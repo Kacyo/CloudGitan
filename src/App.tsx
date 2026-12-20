@@ -19,6 +19,7 @@ import {
   FileImage,
   FileSpreadsheet,
   FileText,
+  Flag,
   Folder,
   FolderPlus,
   GitBranch,
@@ -28,6 +29,8 @@ import {
   LoaderCircle,
   ListFilter,
   LogOut,
+  Megaphone,
+  MessageSquare,
   MoreHorizontal,
   Plus,
   Search,
@@ -45,9 +48,14 @@ import {
   adminUsers,
   ApiError,
   createFolder as apiCreateFolder,
+  createForumPost,
   createShare,
+  deleteForumPost,
+  deleteForumReport,
   deleteFile,
   downloadUrl,
+  getForum,
+  getForumConfig,
   getDrive,
   getShares,
   logout,
@@ -55,13 +63,20 @@ import {
   removeFolder,
   removeRepository,
   revokeShare,
+  reportForumPost,
   toggleStar,
+  updateForumAnnouncement,
+  updateForumConfig,
   updateUserRole,
   uploadFile,
   type AdminUser,
   type CloudUser,
   type DriveFile,
   type DriveSnapshot,
+  type ForumConfig,
+  type ForumPost,
+  type ForumReport,
+  type ForumSnapshot,
   type ShareLink,
   type StorageRepository,
   type UserRole,
@@ -144,7 +159,7 @@ function App() {
   const [activeNav, setActiveNav] = useState('全部文件')
   const [activeFolder, setActiveFolder] = useState('全部文件')
   const [search, setSearch] = useState('')
-  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | 'share' | null>(null)
+  const [modal, setModal] = useState<'repository' | 'folder' | 'users' | 'settings' | 'share' | 'forum-admin' | null>(null)
   const [capacityAlertDismissed, setCapacityAlertDismissed] = useState(false)
   const [toast, setToast] = useState('')
   const [repoName, setRepoName] = useState('')
@@ -160,6 +175,13 @@ function App() {
   const [shareExpiryDays, setShareExpiryDays] = useState<number | null>(7)
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([])
   const [uploadTasksCollapsed, setUploadTasksCollapsed] = useState(false)
+  const [forum, setForum] = useState<ForumSnapshot>({ enabled: false, posts: [], reports: [], announcement: null })
+  const [forumError, setForumError] = useState('')
+  const [forumConfig, setForumConfig] = useState<ForumConfig>({ enabled: false, repositoryMode: 'control', owner: '', name: '', branch: '' })
+  const [forumPostTitle, setForumPostTitle] = useState('')
+  const [forumPostContent, setForumPostContent] = useState('')
+  const [announcementTitle, setAnnouncementTitle] = useState('')
+  const [announcementContent, setAnnouncementContent] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   const uploadTaskId = useRef(0)
@@ -202,6 +224,16 @@ function App() {
     return () => { active = false }
   }, [applySnapshot])
 
+  useEffect(() => {
+    if (authStatus !== 'ready') return
+    getForum().then((snapshot) => {
+      setForum(snapshot)
+      setForumError('')
+    }).catch((error: unknown) => {
+      setForumError(error instanceof Error ? error.message : '无法读取论坛内容。')
+    })
+  }, [authStatus])
+
   const visibleFiles = useMemo(() => {
     let result = files
     if (activeNav === '已加星标') result = result.filter((file) => file.starred)
@@ -221,6 +253,140 @@ function App() {
   const selectNavigation = (label: string) => {
     setActiveNav(label)
     setActiveFolder(label)
+  }
+
+  const refreshForum = async () => {
+    try {
+      const snapshot = await getForum()
+      setForum(snapshot)
+      setForumError('')
+    } catch (error) {
+      setForumError(error instanceof Error ? error.message : '无法读取论坛内容。')
+    }
+  }
+
+  const openForumAdmin = async () => {
+    setPending(true)
+    try {
+      const configResult = await getForumConfig()
+      setForumConfig(configResult.config)
+      setAnnouncementTitle(configResult.config.announcement?.title ?? '')
+      setAnnouncementContent(configResult.config.announcement?.content ?? '')
+      try {
+        const forumResult = await getForum()
+        setForum(forumResult)
+        setForumError('')
+      } catch (error) {
+        setForumError(error instanceof Error ? error.message : '无法读取论坛内容。')
+      }
+      setModal('forum-admin')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '无法读取论坛设置。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const saveForumConfig = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setPending(true)
+    try {
+      const result = await updateForumConfig({
+        enabled: forumConfig.enabled,
+        repositoryMode: forumConfig.repositoryMode,
+        owner: forumConfig.owner,
+        name: forumConfig.name,
+      })
+      setForumConfig(result.config)
+      await refreshForum()
+      if (!result.config.enabled && activeNav === '论坛') {
+        setActiveNav('全部文件')
+        setActiveFolder('全部文件')
+      }
+      notify(result.config.enabled ? '论坛设置已保存' : '实验性论坛已关闭')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '保存论坛设置失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const publishAnnouncement = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setPending(true)
+    try {
+      const result = await updateForumAnnouncement({ title: announcementTitle, content: announcementContent })
+      setForum((current) => ({ ...current, announcement: result.announcement }))
+      notify('公告已发布')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '发布公告失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const clearAnnouncement = async () => {
+    setPending(true)
+    try {
+      await updateForumAnnouncement({ clear: true })
+      setForum((current) => ({ ...current, announcement: null }))
+      setAnnouncementTitle('')
+      setAnnouncementContent('')
+      notify('公告已撤下')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '撤下公告失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const submitForumPost = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setPending(true)
+    try {
+      await createForumPost(forumPostTitle, forumPostContent)
+      setForumPostTitle('')
+      setForumPostContent('')
+      await refreshForum()
+      notify('帖子已发布')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '发布帖子失败。')
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const reportPost = async (post: ForumPost) => {
+    const reason = window.prompt(`举报帖子“${post.title}”的原因：`)
+    if (!reason?.trim()) return
+    try {
+      await reportForumPost(post.id, reason.trim())
+      await refreshForum()
+      notify('举报已提交，管理员会尽快处理')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '提交举报失败。')
+    }
+  }
+
+  const removeForumPost = async (post: ForumPost) => {
+    if (!window.confirm(`删除帖子“${post.title}”？相关举报也会一并移除。`)) return
+    try {
+      await deleteForumPost(post.id)
+      await refreshForum()
+      notify('帖子已删除')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '删除帖子失败。')
+    }
+  }
+
+  const dismissForumReport = async (report: ForumReport) => {
+    try {
+      await deleteForumReport(report.id)
+      await refreshForum()
+      notify('举报已处理')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '处理举报失败。')
+    }
   }
 
   const handleUpload = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -272,6 +438,9 @@ function App() {
           setUploadTasks((current) => current.map((task) => task.id === taskId
             ? { ...task, status: 'failed', error: error instanceof Error ? error.message : '上传失败，请稍后重试。' }
             : task))
+          if (error instanceof ApiError && error.status === 401) {
+            await signOut()
+          }
         }
       }
       if (uploaded > 0) {
@@ -531,6 +700,11 @@ function App() {
               {label === '已加星标' && <span className={`${ui.badge} nav-count`}>{files.filter((file) => file.starred).length}</span>}
             </Button>
           ))}
+          {forum.enabled && (
+            <Button type="button" variant={activeNav === '论坛' ? 'secondary' : 'ghost'} className="nav-item" onPress={() => { setActiveNav('论坛'); setActiveFolder('论坛'); void refreshForum() }}>
+              <MessageSquare size={17} strokeWidth={1.8} /><span>实验性论坛</span>
+            </Button>
+          )}
         </nav>
 
         <div className="sidebar-divider" />
@@ -579,6 +753,80 @@ function App() {
         </header>
 
         <div className="content">
+          {activeNav === '论坛' ? (
+            <section className="forum-page">
+              <div className="welcome-row">
+                <div>
+                  <div className="eyebrow text-xs font-medium uppercase tracking-wide text-blue-700"><span className="eyebrow-dot" />CloudGitan · 实验性功能</div>
+                  <h1 className="mt-2 text-2xl font-semibold tracking-tight text-slate-950">社区论坛</h1>
+                  <p className="welcome-subtitle mt-1 text-sm text-slate-500">交流想法与使用经验，请友善发言。</p>
+                </div>
+                <Button variant="outline" type="button" onPress={() => void refreshForum()}>刷新</Button>
+              </div>
+              {forumError && <Card className="mb-4 border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">{forumError}</Card>}
+              {forum.announcement && (
+                <Card className="forum-announcement mb-4 border border-blue-200 bg-blue-50 p-4">
+                  <div className="flex items-center gap-2 text-blue-800"><Megaphone size={18} /><strong>{forum.announcement.title}</strong></div>
+                  <p className="mt-2 whitespace-pre-wrap text-sm text-blue-900">{forum.announcement.content}</p>
+                  <small className="mt-2 block text-xs text-blue-700">管理员公告 · {relativeTime(forum.announcement.updatedAt)}</small>
+                </Card>
+              )}
+              <Card className="forum-composer mb-5 p-4">
+                <h2 className="text-base font-semibold text-slate-900">发布新帖子</h2>
+                <form className="forum-form" onSubmit={submitForumPost}>
+                  <Input aria-label="帖子标题" required maxLength={120} value={forumPostTitle} onChange={(event: ChangeEvent<HTMLInputElement>) => setForumPostTitle(event.target.value)} placeholder="标题" />
+                  <textarea className="forum-textarea" aria-label="帖子内容" required maxLength={15000} rows={5} value={forumPostContent} onChange={(event) => setForumPostContent(event.target.value)} placeholder="写下你想分享的内容..." />
+                  <div className="flex justify-end"><Button variant="primary" type="submit" isDisabled={pending || !forumPostTitle.trim() || !forumPostContent.trim()}>发布帖子</Button></div>
+                </form>
+              </Card>
+              {user?.role === 'admin' && forum.reports.length > 0 && (
+                <Card className="forum-reports mb-5 p-4">
+                  <h2 className="mb-3 flex items-center gap-2 text-base font-semibold text-slate-900"><Flag size={17} />待处理举报 · {forum.reports.length}</h2>
+                  <div className="grid gap-2">
+                    {forum.reports.map((report) => (
+                      <article className="forum-report rounded-lg border border-amber-200 bg-amber-50 p-3" key={report.id}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <strong className="text-sm text-slate-800">{report.postTitle}</strong>
+                          <Button variant="ghost" type="button" onPress={() => dismissForumReport(report)}>标记已处理</Button>
+                        </div>
+                        <p className="mt-1 whitespace-pre-wrap text-sm text-slate-700">{report.reason}</p>
+                        <small className="mt-1 block text-xs text-slate-500">举报人 @{report.reporterLogin} · {relativeTime(report.createdAt)}</small>
+                      </article>
+                    ))}
+                  </div>
+                </Card>
+              )}
+              <div className="forum-post-list">
+                {forum.posts.map((post) => (
+                  <Card className="forum-post p-4" key={post.id}>
+                    <div className="forum-post-author">
+                      {post.authorAvatarUrl
+                        ? <img src={post.authorAvatarUrl} alt="" className="h-9 w-9 rounded-full object-cover" />
+                        : <span className="grid h-9 w-9 place-items-center rounded-full bg-slate-100 text-sm font-semibold text-slate-600">{post.authorLogin[0]?.toUpperCase()}</span>}
+                      <div className="min-w-0 flex-1">
+                        <strong className="block text-sm text-slate-800">{post.authorName}</strong>
+                        <small className="text-xs text-slate-500">@{post.authorLogin} · {relativeTime(post.createdAt)}</small>
+                      </div>
+                      {user?.role === 'admin'
+                        ? <Button variant="ghost" type="button" onPress={() => void removeForumPost(post)}><Trash2 size={15} />删除</Button>
+                        : <Button variant="ghost" type="button" onPress={() => void reportPost(post)}><Flag size={15} />举报</Button>}
+                    </div>
+                    <h3 className="mt-3 text-base font-semibold text-slate-900">{post.title}</h3>
+                    <p className="forum-post-content mt-2 whitespace-pre-wrap text-sm text-slate-700">{post.content}</p>
+                  </Card>
+                ))}
+                {forum.posts.length === 0 && <Card className="forum-empty p-8 text-center text-sm text-slate-500">还没有帖子，来发布第一篇吧。</Card>}
+              </div>
+            </section>
+          ) : (
+            <>
+          {forum.announcement && (
+            <Card className="forum-announcement mb-4 border border-blue-200 bg-blue-50 p-4">
+              <div className="flex items-center gap-2 text-blue-800"><Megaphone size={18} /><strong>{forum.announcement.title}</strong></div>
+              <p className="mt-2 whitespace-pre-wrap text-sm text-blue-900">{forum.announcement.content}</p>
+              <small className="mt-2 block text-xs text-blue-700">管理员公告 · {relativeTime(forum.announcement.updatedAt)}</small>
+            </Card>
+          )}
           <section className="welcome-row">
             <div>
               <div className="eyebrow text-xs font-medium uppercase tracking-wide text-blue-700"><span className="eyebrow-dot" />CloudGitan · {user?.role === 'admin' ? '管理员空间' : '个人空间'}</div>
@@ -715,6 +963,8 @@ function App() {
           </section>
 
           <footer className="page-footer text-xs text-slate-500"><span><span className="footer-dot" />所有系统运行正常</span><span>由 Cloudflare 与 GitHub 提供支持 <Cloud size={14} /></span></footer>
+            </>
+          )}
         </div>
       </main>
 
@@ -839,6 +1089,55 @@ function App() {
                   </div>
                 </Modal.Body>
               </>
+            ) : modal === 'forum-admin' ? (
+              <>
+                <Modal.Header className="mb-4">
+                  <Modal.Icon className="modal-icon rounded-xl bg-blue-50 text-blue-700"><MessageSquare size={22} /></Modal.Icon>
+                  <Modal.Heading className="text-lg font-semibold text-slate-950">实验性论坛管理</Modal.Heading>
+                  <p className={ui.muted}>设置论坛仓库与公告。公告仅管理员可发布，所有论坛用户均可查看。</p>
+                </Modal.Header>
+                <Modal.Body className="p-0">
+                  <form className="forum-form" onSubmit={saveForumConfig}>
+                    <Button type="button" variant={forumConfig.enabled ? 'primary' : 'outline'} onPress={() => setForumConfig((current) => ({ ...current, enabled: !current.enabled }))}>
+                      {forumConfig.enabled ? '论坛已开启 · 点击关闭' : '论坛已关闭 · 点击开启'}
+                    </Button>
+                    <Select
+                      value={forumConfig.repositoryMode}
+                      onChange={(value) => {
+                        if (value === 'control' || value === 'separate') setForumConfig((current) => ({ ...current, repositoryMode: value }))
+                      }}
+                    >
+                      <Label>论坛数据仓库</Label>
+                      <Select.Trigger><Select.Value /><Select.Indicator /></Select.Trigger>
+                      <Select.Popover>
+                        <ListBox>
+                          <ListBox.Item id="control" textValue="与控制仓库共享">与控制仓库共享</ListBox.Item>
+                          <ListBox.Item id="separate" textValue="连接独立私有仓库">连接独立私有仓库</ListBox.Item>
+                        </ListBox>
+                      </Select.Popover>
+                    </Select>
+                    {forumConfig.repositoryMode === 'separate' && (
+                      <>
+                        <Input aria-label="论坛仓库所有者" required value={forumConfig.owner} onChange={(event: ChangeEvent<HTMLInputElement>) => setForumConfig((current) => ({ ...current, owner: event.target.value }))} placeholder="GitHub 所有者" />
+                        <Input aria-label="论坛仓库名称" required value={forumConfig.name} onChange={(event: ChangeEvent<HTMLInputElement>) => setForumConfig((current) => ({ ...current, name: event.target.value }))} placeholder="私有仓库名称" />
+                        <p className="text-xs text-slate-500">仓库必须为管理员可写的私有仓库。帖子和举报由论坛管理员授权写入。</p>
+                      </>
+                    )}
+                    <Button variant="primary" type="submit" isDisabled={pending}>{pending ? '正在保存…' : '保存论坛设置'}</Button>
+                  </form>
+                  <div className="my-5 border-t border-slate-200" />
+                  <h3 className="mb-1 flex items-center gap-2 text-sm font-semibold text-slate-900"><Megaphone size={16} />管理员公告</h3>
+                  <p className="text-xs text-slate-500">公告会显示在网盘首页，即使论坛关闭也可发布。</p>
+                  <form className="forum-form" onSubmit={publishAnnouncement}>
+                    <Input aria-label="公告标题" required maxLength={120} value={announcementTitle} onChange={(event: ChangeEvent<HTMLInputElement>) => setAnnouncementTitle(event.target.value)} placeholder="公告标题" />
+                    <textarea className="forum-textarea" aria-label="公告内容" required maxLength={5000} rows={4} value={announcementContent} onChange={(event) => setAnnouncementContent(event.target.value)} placeholder="公告内容..." />
+                    <div className="flex flex-wrap justify-end gap-2">
+                      {forum.announcement && <Button variant="ghost" type="button" isDisabled={pending} onPress={() => void clearAnnouncement()}>撤下公告</Button>}
+                      <Button variant="primary" type="submit" isDisabled={pending}>{pending ? '正在保存…' : '发布公告'}</Button>
+                    </div>
+                  </form>
+                </Modal.Body>
+              </>
             ) : (
               <>
                 <Modal.Header className="mb-4">
@@ -853,6 +1152,7 @@ function App() {
                   </Card>
                   <div className="settings-actions">
                     {user?.role === 'admin' && <Button variant="secondary" type="button" onPress={loadAdminUsers}><Users size={16} />管理账户</Button>}
+                    {user?.role === 'admin' && <Button variant="secondary" type="button" onPress={() => void openForumAdmin()}><MessageSquare size={16} />论坛管理</Button>}
                     <Button variant="danger" type="button" onPress={signOut}><LogOut size={16} />退出 GitHub 登录</Button>
                   </div>
                   <div className="modal-note rounded-lg border border-blue-100 bg-blue-50 p-3 text-sm text-blue-900"><ShieldCheck size={15} />令牌使用 AES-GCM 加密后保存在私有控制仓库中。</div>

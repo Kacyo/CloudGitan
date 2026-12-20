@@ -4,6 +4,8 @@ CloudGitan is a Vite + React + KTUI drive hosted by Cloudflare Workers. GitHub O
 
 The first GitHub account to complete sign-in is the administrator. Later accounts are members by default. Administrators can promote or demote members; the first administrator cannot be demoted.
 
+The experimental forum is disabled by default and can only be enabled by an administrator. The administrator chooses either the private control repository or a separate writable private GitHub repository for forum data. Signed-in users can create posts and report posts; administrators can review reports and delete posts. Administrators can publish or remove a site-wide announcement independently of the forum toggle.
+
 ## Requirements
 
 - Node.js 20.19+ or 22.12+
@@ -72,5 +74,6 @@ After deployment, set the OAuth App homepage and callback URLs to the deployed W
 - File owners can create public bearer links with 1-, 7-, or 30-day expiration, or choose no expiration. Anyone with an active link can download the file without signing in. The link token is shown only once; only its SHA-256 hash is saved in the account record. Owners can list and revoke links at any time.
 - The displayed capacity is a CloudGitan **soft quota**, configured per connected repository; GitHub does not expose a fixed storage quota for ordinary repositories. The 5 GB warning uses the remaining configured soft quota, not an estimate of GitHub's internal capacity.
 - The default upload limit is 100 MiB per file (`MAX_FILE_BYTES` in `wrangler.jsonc`). GitHub recommends Git LFS for files over 100 MiB and warns on pushes over 50 MiB.
+- Forum configuration and the site-wide announcement are stored in `system/forum-config.json`. When enabled, posts and reports are stored in `forum/data.json` in the selected private repository. For a separate forum repository, the first administrator's GitHub OAuth access must remain valid and retain write access.
 - Deleting a file also deletes it from GitHub. A repository cannot be disconnected while it still contains indexed files.
 - The control repository contains account records and encrypted OAuth tokens. Back it up and restrict access; its PAT and the token-encryption secret are required to recover user data.

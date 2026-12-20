@@ -55,6 +55,50 @@ export interface ShareLink {
   expiresAt: string | null
 }
 
+export interface ForumConfig {
+  enabled: boolean
+  repositoryMode: 'control' | 'separate'
+  owner: string
+  name: string
+  branch: string
+  announcement?: ForumAnnouncement | null
+}
+
+export interface ForumPost {
+  id: string
+  authorId: number
+  authorLogin: string
+  authorName: string
+  authorAvatarUrl: string
+  title: string
+  content: string
+  createdAt: string
+}
+
+export interface ForumReport {
+  id: string
+  postId: string
+  postTitle: string
+  reporterId: number
+  reporterLogin: string
+  reason: string
+  createdAt: string
+}
+
+export interface ForumAnnouncement {
+  title: string
+  content: string
+  updatedAt: string
+  updatedBy: string
+}
+
+export interface ForumSnapshot {
+  enabled: boolean
+  posts: ForumPost[]
+  reports: ForumReport[]
+  announcement: ForumAnnouncement | null
+}
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -195,5 +239,49 @@ export function updateUserRole(id: number, role: UserRole): Promise<{ user: Clou
   return request(`/api/admin/users/${id}`, {
     method: 'PATCH',
     body: JSON.stringify({ role }),
+  })
+}
+
+export function getForum(): Promise<ForumSnapshot> {
+  return request('/api/forum')
+}
+
+export function getForumConfig(): Promise<{ config: ForumConfig }> {
+  return request('/api/admin/forum/config')
+}
+
+export function updateForumConfig(config: Pick<ForumConfig, 'enabled' | 'repositoryMode' | 'owner' | 'name'>): Promise<{ config: ForumConfig }> {
+  return request('/api/admin/forum/config', {
+    method: 'PUT',
+    body: JSON.stringify(config),
+  })
+}
+
+export function createForumPost(title: string, content: string): Promise<{ post: ForumPost; posts: ForumPost[] }> {
+  return request('/api/forum/posts', {
+    method: 'POST',
+    body: JSON.stringify({ title, content }),
+  })
+}
+
+export function reportForumPost(postId: string, reason: string): Promise<{ reported: boolean }> {
+  return request(`/api/forum/posts/${encodeURIComponent(postId)}/reports`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  })
+}
+
+export function deleteForumPost(postId: string): Promise<{ posts: ForumPost[]; reports: ForumReport[] }> {
+  return request(`/api/admin/forum/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' })
+}
+
+export function deleteForumReport(reportId: string): Promise<{ reports: ForumReport[] }> {
+  return request(`/api/admin/forum/reports/${encodeURIComponent(reportId)}`, { method: 'DELETE' })
+}
+
+export function updateForumAnnouncement(value: { title?: string; content?: string; clear?: boolean }): Promise<{ announcement: ForumAnnouncement | null }> {
+  return request('/api/admin/forum/announcement', {
+    method: 'PUT',
+    body: JSON.stringify(value),
   })
 }
