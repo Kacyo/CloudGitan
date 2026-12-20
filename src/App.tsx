@@ -351,6 +351,7 @@ function App() {
     }).catch((error: unknown) => {
       if (!active) return
       if (error instanceof ApiError && error.status === 401) {
+        setPageError(error.message)
         setAuthStatus('signed-out')
         return
       }
@@ -953,7 +954,7 @@ function App() {
   }, [])
 
   if (authStatus === 'loading') {
-    return <div className="auth-screen bg-slate-50"><Card className="auth-card p-8"><span className="brand-mark grid h-8 w-8 place-items-center rounded-lg bg-slate-900 text-white"><Cloud size={21} /></span><h1 className="mt-4 text-xl font-semibold text-slate-900">正在连接 CloudGitan</h1><p className={`${ui.muted} mt-2`}>正在读取你的加密账户与文件索引…</p></Card></div>
+    return <div className="auth-screen bg-slate-50"><Card className="auth-card p-8"><span className="brand-mark grid h-8 w-8 place-items-center rounded-lg bg-slate-900 text-white"><Cloud size={21} /></span><h1 className="mt-4 text-xl font-semibold text-slate-900">正在连接 CloudGitan</h1><p className={`${ui.muted} mt-2`}>正在验证 GitHub 授权并读取文件索引…</p></Card></div>
   }
 
   if (authStatus === 'signed-out' || authStatus === 'error') {
@@ -962,8 +963,8 @@ function App() {
         <Card className="auth-card p-8">
           <span className="brand-mark auth-brand grid h-8 w-8 place-items-center rounded-lg bg-slate-900 text-white"><Cloud size={21} /></span>
           <div className="brand-line text-xl font-semibold text-slate-900">cloud<span className="text-blue-600">gitan</span><small className="ml-2 rounded-full bg-blue-50 px-2 py-1 text-[10px] font-semibold tracking-wide text-blue-700">BETA</small></div>
-          <h1 className="mt-5 text-2xl font-semibold text-slate-900">{authStatus === 'signed-out' ? '你的文件，由你掌控' : '无法连接 CloudGitan'}</h1>
-          <p className={`${ui.muted} mt-2`}>{authStatus === 'signed-out' ? '使用 GitHub 安全登录。你的第一个账户将成为管理员，之后的账户默认为成员。' : pageError}</p>
+          <h1 className="mt-5 text-2xl font-semibold text-slate-900">{authStatus === 'signed-out' ? pageError.includes('GitHub 授权已失效') ? 'GitHub 授权已过期' : '你的文件，由你掌控' : '无法连接 CloudGitan'}</h1>
+          <p className={`${ui.muted} mt-2`}>{authStatus === 'signed-out' ? pageError || '使用 GitHub 安全登录。你的第一个账户将成为管理员，之后的账户默认为成员。' : pageError}</p>
           {authStatus === 'error' && <Button variant="ghost" className="auth-retry" type="button" onPress={() => { setAuthStatus('loading'); refreshDrive().catch((error: unknown) => { setPageError(error instanceof Error ? error.message : '服务连接失败。'); setAuthStatus('error') }) }}>重试连接</Button>}
           <a className="auth-login inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-slate-700" href="/api/auth/login"><GitBranch size={18} />使用 GitHub 登录</a>
           <div className="auth-security text-xs text-slate-500"><ShieldCheck size={15} />授权仅由 Cloudflare Worker 安全处理</div>

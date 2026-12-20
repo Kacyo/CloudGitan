@@ -1313,7 +1313,10 @@ async function api(request: Request, env: Env): Promise<Response> {
     return json({ reports: data.reports })
   }
 
-  if (path === '/api/me' && method === 'GET') return json(await driveSummary(env, account, userId))
+  if (path === '/api/me' && method === 'GET') {
+    await githubRequest(await getGithubToken(account, env), '/user')
+    return json(await driveSummary(env, account, userId))
+  }
   if (path === '/api/repos' && method === 'GET') return json({ repositories: repositorySummary(account) })
   if (path === '/api/repos' && method === 'POST') return addRepository(request, env, userId, account)
   const repositorySharesMatch = path.match(/^\/api\/repos\/([^/]+)\/shares(?:\/([^/]+))?$/)
