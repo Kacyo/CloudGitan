@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FocusEvent, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FocusEvent, type FormEvent, type ReactNode } from 'react'
 import { Button, Card, Dropdown, Input, Label, ListBox, Modal, ProgressBar, Select } from '@heroui/react'
 import {
   Archive,
@@ -31,6 +31,7 @@ import {
   LogOut,
   Megaphone,
   MessageSquare,
+  Pin,
   MoreHorizontal,
   Plus,
   Search,
@@ -39,6 +40,8 @@ import {
   ShieldCheck,
   Star,
   Trash2,
+  ThumbsDown,
+  ThumbsUp,
   Upload,
   Users,
   X,
@@ -58,6 +61,7 @@ import {
   downloadUrl,
   getForum,
   getForumConfig,
+  getForumMembers,
   getDrive,
   getShares,
   logout,
@@ -66,6 +70,8 @@ import {
   removeRepository,
   revokeShare,
   reportForumPost,
+  setForumPostPinned,
+  setForumPostReaction,
   toggleStar,
   updateForumAnnouncement,
   updateForumConfig,
@@ -76,7 +82,9 @@ import {
   type DriveFile,
   type DriveSnapshot,
   type ForumConfig,
+  type ForumMember,
   type ForumPost,
+  type ForumReaction,
   type ForumReply,
   type ForumReport,
   type ForumSnapshot,
@@ -149,6 +157,111 @@ function FileIcon({ file }: { file: DriveFile }) {
   return <Icon size={19} strokeWidth={1.8} />
 }
 
+function ForumTextarea({
+  value,
+  onChange,
+  members,
+  label,
+  placeholder,
+  rows,
+  maxLength,
+}: {
+  value: string
+  onChange: (value: string) => void
+  members: ForumMember[]
+  label: string
+  placeholder: string
+  rows: number
+  maxLength: number
+}) {
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const [mentionQuery, setMentionQuery] = useState<{ start: number; query: string } | null>(null)
+  const suggestions = mentionQuery
+    ? members.filter((member) => `${member.login} ${member.name ?? ''}`.toLowerCase().includes(mentionQuery.query.toLowerCase())).slice(0, 5)
+    : []
+
+  const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    const nextValue = event.target.value
+    const cursor = event.currentTarget.selectionStart
+    const beforeCursor = nextValue.slice(0, cursor)
+    const atIndex = beforeCursor.lastIndexOf('@')
+    if (atIndex >= 0 && (atIndex === 0 || !/[A-Za-z0-9_-]/.test(beforeCursor[atIndex - 1]))) {
+      const query = beforeCursor.slice(atIndex + 1)
+      setMentionQuery(/^[A-Za-z0-9-]*$/.test(query) ? { start: atIndex, query } : null)
+    } else {
+      setMentionQuery(null)
+    }
+    onChange(nextValue)
+  }
+
+  const insertMention = (member: ForumMember) => {
+    const input = inputRef.current
+    if (!mentionQuery || !input) return
+    const end = input.selectionStart
+    const insertion = `@${member.login} `
+    const nextValue = `${value.slice(0, mentionQuery.start)}${insertion}${value.slice(end)}`
+    const cursor = mentionQuery.start + insertion.length
+    onChange(nextValue)
+    setMentionQuery(null)
+    requestAnimationFrame(() => {
+      input.focus()
+      input.setSelectionRange(cursor, cursor)
+    })
+  }
+
+  return (
+    <div className="forum-mention-field">
+      <textarea
+        ref={inputRef}
+        className="forum-textarea"
+        aria-label={label}
+        required
+        maxLength={maxLength}
+        rows={rows}
+        value={value}
+        onChange={handleChange}
+        onBlur={() => window.setTimeout(() => setMentionQuery(null), 120)}
+        placeholder={placeholder}
+      />
+      {suggestions.length > 0 && (
+        <div className="forum-mention-suggestions" role="listbox" aria-label="提及用户">
+          {suggestions.map((member) => (
+            <button
+              className="forum-mention-option"
+              key={member.id}
+              type="button"
+              role="option"
+              aria-selected="false"
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => insertMention(member)}
+            >
+              <span className="forum-mention-avatar">{member.avatarUrl ? <img src={member.avatarUrl} alt="" /> : member.login[0]?.toUpperCase()}</span>
+              <span><strong>{member.name || member.login}</strong><small>@{member.login}</small></span>
+              {member.role === 'admin' && <span className="forum-admin-badge">管理员</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function renderForumContent(content: string): ReactNode[] {
+  const parts: ReactNode[] = []
+  const pattern = /(^|[\s([{])@([A-Za-z0-9-]+)/g
+  let lastIndex = 0
+  for (const match of content.matchAll(pattern)) {
+    const matchStart = match.index ?? 0
+    const mentionStart = matchStart + match[1].length
+    if (mentionStart > lastIndex) parts.push(content.slice(lastIndex, mentionStart))
+    const login = match[2]
+    parts.push(<a className="forum-mention-link" href={`https://github.com/${encodeURIComponent(login)}`} key={`${mentionStart}-${login}`} rel="noreferrer" target="_blank">@{login}</a>)
+    lastIndex = mentionStart + login.length + 1
+  }
+  if (lastIndex < content.length) parts.push(content.slice(lastIndex))
+  return parts
+}
+
 function App() {
   const [user, setUser] = useState<CloudUser | null>(null)
   const [files, setFiles] = useState<DriveFile[]>([])
@@ -179,6 +292,8 @@ function App() {
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([])
   const [uploadTasksCollapsed, setUploadTasksCollapsed] = useState(false)
   const [forum, setForum] = useState<ForumSnapshot>({ enabled: false, posts: [], reports: [], announcement: null })
+  const [forumMembers, setForumMembers] = useState<ForumMember[]>([])
+  const [reactingPostIds, setReactingPostIds] = useState<string[]>([])
   const [forumError, setForumError] = useState('')
   const [forumConfig, setForumConfig] = useState<ForumConfig>({ enabled: false, repositoryMode: 'control', owner: '', name: '', branch: '' })
   const [forumPostTitle, setForumPostTitle] = useState('')
@@ -233,7 +348,17 @@ function App() {
     if (authStatus !== 'ready') return
     getForum().then((snapshot) => {
       setForum(snapshot)
-      setForumError('')
+      if (!snapshot.enabled) {
+        setForumMembers([])
+        setForumError('')
+        return
+      }
+      getForumMembers().then(({ members }) => {
+        setForumMembers(members)
+        setForumError('')
+      }).catch((error: unknown) => {
+        setForumError(error instanceof Error ? error.message : '无法读取论坛成员。')
+      })
     }).catch((error: unknown) => {
       setForumError(error instanceof Error ? error.message : '无法读取论坛内容。')
     })
@@ -264,6 +389,12 @@ function App() {
     try {
       const snapshot = await getForum()
       setForum(snapshot)
+      if (snapshot.enabled) {
+        const { members } = await getForumMembers()
+        setForumMembers(members)
+      } else {
+        setForumMembers([])
+      }
       setForumError('')
     } catch (error) {
       setForumError(error instanceof Error ? error.message : '无法读取论坛内容。')
@@ -422,6 +553,37 @@ function App() {
     }
   }
 
+  const toggleForumPostPin = async (post: ForumPost) => {
+    try {
+      const { post: updatedPost } = await setForumPostPinned(post.id, !post.isPinned)
+      setForum((current) => ({
+        ...current,
+        posts: current.posts
+          .map((item) => item.id === updatedPost.id ? updatedPost : item)
+          .sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.createdAt.localeCompare(a.createdAt)),
+      }))
+      notify(updatedPost.isPinned ? '帖子已置顶' : '已取消置顶')
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '更新置顶状态失败。')
+    }
+  }
+
+  const reactToForumPost = async (post: ForumPost, reaction: ForumReaction | null) => {
+    if (reactingPostIds.includes(post.id)) return
+    setReactingPostIds((current) => [...current, post.id])
+    try {
+      const { post: updatedPost } = await setForumPostReaction(post.id, reaction)
+      setForum((current) => ({
+        ...current,
+        posts: current.posts.map((item) => item.id === updatedPost.id ? updatedPost : item),
+      }))
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '提交投票失败。')
+    } finally {
+      setReactingPostIds((current) => current.filter((id) => id !== post.id))
+    }
+  }
+
   const dismissForumReport = async (report: ForumReport) => {
     try {
       await deleteForumReport(report.id)
@@ -431,6 +593,10 @@ function App() {
       notify(error instanceof Error ? error.message : '处理举报失败。')
     }
   }
+
+  const isForumAdmin = (memberId: number) => user?.id === memberId
+    ? user.role === 'admin'
+    : forumMembers.some((member) => member.id === memberId && member.role === 'admin')
 
   const handleUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const selected = Array.from(event.target.files ?? [])
@@ -851,15 +1017,42 @@ function App() {
                         ? <img src={post.authorAvatarUrl} alt="" className="h-9 w-9 rounded-full object-cover" />
                         : <span className="grid h-9 w-9 place-items-center rounded-full bg-slate-100 text-sm font-semibold text-slate-600">{post.authorLogin[0]?.toUpperCase()}</span>}
                       <div className="min-w-0 flex-1">
-                        <strong className="block text-sm text-slate-800">{post.authorName}</strong>
+                        <strong className="forum-author-name text-sm text-slate-800">{post.authorName}{isForumAdmin(post.authorId) && <span className="forum-admin-badge">管理员</span>}</strong>
                         <small className="text-xs text-slate-500">@{post.authorLogin} · {relativeTime(post.createdAt)}</small>
                       </div>
                       {user?.role === 'admin'
-                        ? <Button variant="ghost" type="button" onPress={() => void removeForumPost(post)}><Trash2 size={15} />删除</Button>
+                        ? <div className="flex items-center gap-1">
+                          <Button variant="ghost" type="button" onPress={() => void toggleForumPostPin(post)}><Pin size={15} />{post.isPinned ? '取消置顶' : '置顶'}</Button>
+                          <Button variant="ghost" type="button" onPress={() => void removeForumPost(post)}><Trash2 size={15} />删除</Button>
+                        </div>
                         : <Button variant="ghost" type="button" onPress={() => void reportPost(post)}><Flag size={15} />举报</Button>}
                     </div>
-                    <h3 className="mt-3 text-base font-semibold text-slate-900">{post.title}</h3>
-                    <p className="forum-post-content mt-2 whitespace-pre-wrap text-sm text-slate-700">{post.content}</p>
+                    <h3 className="mt-3 flex items-center gap-2 text-base font-semibold text-slate-900">{post.isPinned && <span className="forum-pinned-badge"><Pin size={13} />置顶</span>}{post.title}</h3>
+                    <p className="forum-post-content mt-2 whitespace-pre-wrap text-sm text-slate-700">{renderForumContent(post.content)}</p>
+                    <div className="forum-reaction-controls" aria-label="帖子投票">
+                      <Button
+                        className={`forum-reaction-button${post.myReaction === 'like' ? ' is-selected' : ''}`}
+                        variant="ghost"
+                        type="button"
+                        aria-label={`点赞，当前 ${post.likeCount}`}
+                        aria-pressed={post.myReaction === 'like'}
+                        isDisabled={reactingPostIds.includes(post.id)}
+                        onPress={() => void reactToForumPost(post, post.myReaction === 'like' ? null : 'like')}
+                      >
+                        <ThumbsUp size={16} /><span>赞</span><span>{post.likeCount}</span>
+                      </Button>
+                      <Button
+                        className={`forum-reaction-button${post.myReaction === 'dislike' ? ' is-selected' : ''}`}
+                        variant="ghost"
+                        type="button"
+                        aria-label={`踩，当前 ${post.dislikeCount}`}
+                        aria-pressed={post.myReaction === 'dislike'}
+                        isDisabled={reactingPostIds.includes(post.id)}
+                        onPress={() => void reactToForumPost(post, post.myReaction === 'dislike' ? null : 'dislike')}
+                      >
+                        <ThumbsDown size={16} /><span>踩</span><span>{post.dislikeCount}</span>
+                      </Button>
+                    </div>
                     <div className="forum-replies">
                       <div className="forum-replies-heading">
                         <span className="text-xs font-medium text-slate-500">{post.replies.length} 条回复</span>
@@ -881,17 +1074,25 @@ function App() {
                             : <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full bg-slate-100 text-xs font-semibold text-slate-600">{reply.authorLogin[0]?.toUpperCase()}</span>}
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-baseline gap-x-2">
-                              <strong className="text-xs text-slate-800">{reply.authorName}</strong>
+                              <strong className="forum-author-name text-xs text-slate-800">{reply.authorName}{isForumAdmin(reply.authorId) && <span className="forum-admin-badge">管理员</span>}</strong>
                               <small className="text-xs text-slate-500">@{reply.authorLogin} · {relativeTime(reply.createdAt)}</small>
                             </div>
-                            <p className="forum-post-content mt-1 whitespace-pre-wrap text-sm text-slate-700">{reply.content}</p>
+                            <p className="forum-post-content mt-1 whitespace-pre-wrap text-sm text-slate-700">{renderForumContent(reply.content)}</p>
                           </div>
                           {user?.role === 'admin' && <Button variant="ghost" isIconOnly className={ui.iconButton} type="button" aria-label="删除回复" onPress={() => void removeForumReply(post.id, reply)}><Trash2 size={14} /></Button>}
                         </article>
                       ))}
                       {replyingToPostId === post.id && (
                         <form className="forum-reply-form" onSubmit={(event) => void submitForumReply(event, post.id)}>
-                          <textarea className="forum-textarea" aria-label={`回复帖子 ${post.title}`} required maxLength={5000} rows={3} value={forumReplyContent} onChange={(event) => setForumReplyContent(event.target.value)} placeholder="写下你的回复..." />
+                          <ForumTextarea
+                            label={`回复帖子 ${post.title}`}
+                            placeholder="写下你的回复... 输入 @ 可提及用户"
+                            rows={3}
+                            maxLength={5000}
+                            value={forumReplyContent}
+                            onChange={setForumReplyContent}
+                            members={forumMembers}
+                          />
                           <div className="flex justify-end gap-2">
                             <Button variant="ghost" type="button" onPress={() => setReplyingToPostId(null)}>取消</Button>
                             <Button variant="primary" type="submit" isDisabled={pending || !forumReplyContent.trim()}>发布回复</Button>
@@ -1185,7 +1386,15 @@ function App() {
                 <Modal.Body className="p-0">
                   <form className="forum-form" onSubmit={submitForumPost}>
                     <Input aria-label="帖子标题" required maxLength={120} value={forumPostTitle} onChange={(event: ChangeEvent<HTMLInputElement>) => setForumPostTitle(event.target.value)} placeholder="标题" />
-                    <textarea className="forum-textarea" aria-label="帖子内容" required maxLength={15000} rows={7} value={forumPostContent} onChange={(event) => setForumPostContent(event.target.value)} placeholder="写下你想分享的内容..." />
+                    <ForumTextarea
+                      label="帖子内容"
+                      placeholder="写下你想分享的内容... 输入 @ 可提及用户"
+                      rows={7}
+                      maxLength={15000}
+                      value={forumPostContent}
+                      onChange={setForumPostContent}
+                      members={forumMembers}
+                    />
                     <Button variant="primary" type="submit" isDisabled={pending || !forumPostTitle.trim() || !forumPostContent.trim()}>{pending ? '正在发布…' : '发布帖子'}</Button>
                   </form>
                 </Modal.Body>

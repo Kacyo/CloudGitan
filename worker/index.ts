@@ -90,7 +90,19 @@ interface ForumPost {
   title: string
   content: string
   createdAt: string
+  isPinned?: boolean
+  reactions?: Record<string, ForumReaction>
   replies?: ForumReply[]
+}
+
+type ForumReaction = 'like' | 'dislike'
+
+interface ForumPostResponse extends Omit<ForumPost, 'reactions' | 'isPinned' | 'replies'> {
+  isPinned: boolean
+  replies: ForumReply[]
+  likeCount: number
+  dislikeCount: number
+  myReaction: ForumReaction | null
 }
 
 interface ForumReply {
@@ -395,6 +407,20 @@ async function getGithubToken(account: Account, env: Env): Promise<string> {
 
 function emptyForumData(): ForumData {
   return { posts: [], reports: [], announcement: null }
+}
+
+function forumPostResponse(post: ForumPost, userId: number): ForumPostResponse {
+  const { reactions, ...visiblePost } = post
+  const votes = Object.values(reactions ?? {})
+  const myReaction = reactions?.[String(userId)]
+  return {
+    ...visiblePost,
+    isPinned: post.isPinned ?? false,
+    replies: post.replies ?? [],
+    likeCount: votes.filter((reaction) => reaction === 'like').length,
+    dislikeCount: votes.filter((reaction) => reaction === 'dislike').length,
+    myReaction: myReaction === 'like' || myReaction === 'dislike' ? myReaction : null,
+  }
 }
 
 async function loadForumConfig(env: Env): Promise<StoredJson<ForumConfig>> {
@@ -917,10 +943,31 @@ async function api(request: Request, env: Env): Promise<Response> {
     const data = (await readForumData(env, config)).value
     return json({
       enabled: true,
-      posts: data.posts.map((post) => ({ ...post, replies: post.replies ?? [] })).sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      posts: data.posts
+        .map((post) => forumPostResponse(post, userId))
+        .sort((a, b) => Number(b.isPinned) - Number(a.isPinned) || b.createdAt.localeCompare(a.createdAt)),
       reports: account.user.role === 'admin' ? data.reports.slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt)) : [],
       announcement: config.announcement ?? data.announcement,
     })
+  }
+  if (path === '/api/forum/members' && method === 'GET') {
+    const config = (await loadForumConfig(env)).value
+    if (!config.enabled) return json({ members: [] })
+    const response = await githubRequest(
+      env.GITHUB_CONTROL_TOKEN,
+      `/repos/${encodeURIComponent(env.GITHUB_CONTROL_OWNER)}/${encodeURIComponent(env.GITHUB_CONTROL_REPO)}/contents/accounts?ref=${encodeURIComponent(env.GITHUB_CONTROL_BRANCH)}`,
+    )
+    const entries = await response.json() as Array<{ name: string; type: string }>
+    const members = await Promise.all(entries
+      .filter((entry) => entry.type === 'file' && /^\d+\.json$/.test(entry.name))
+      .map(async (entry) => {
+        const id = Number(entry.name.slice(0, -5))
+        const stored = await readControlJson<Account>(env, ACCOUNT_PATH(id))
+        if (!stored) return null
+        const { user } = stored.value
+        return { id: user.id, login: user.login, name: user.name, avatarUrl: user.avatarUrl, role: user.role }
+      }))
+    return json({ members: members.filter((member) => member !== null) })
   }
   if (path === '/api/admin/forum/config' && method === 'GET') {
     if (account.user.role !== 'admin') fail(403, '只有管理员可以设置论坛。')
@@ -972,13 +1019,46 @@ async function api(request: Request, env: Env): Promise<Response> {
       title,
       content,
       createdAt: new Date().toISOString(),
+      isPinned: false,
       replies: [],
     }
     const data = await mutateForumData(env, config, (current) => {
       if (current.posts.length >= 1000) fail(409, '论坛帖子数量已达到上限。')
       return { ...current, posts: [post, ...current.posts] }
     })
-    return json({ post, posts: data.posts.map((item) => ({ ...item, replies: item.replies ?? [] })) }, 201)
+    return json({
+      post: forumPostResponse(post, userId),
+      posts: data.posts.map((item) => forumPostResponse(item, userId)),
+    }, 201)
+  }
+  const forumReactionMatch = path.match(/^\/api\/forum\/posts\/([^/]+)\/reaction$/)
+  if (forumReactionMatch && method === 'PUT') {
+    const config = (await loadForumConfig(env)).value
+    if (!config.enabled) fail(404, '实验性论坛尚未开启。')
+    const body = await request.json() as { reaction?: unknown }
+    if (body.reaction !== null && body.reaction !== 'like' && body.reaction !== 'dislike') {
+      fail(400, '无效的投票类型。')
+    }
+    const reaction = body.reaction
+    const postId = decodeURIComponent(forumReactionMatch[1])
+    let updatedPost: ForumPost | undefined
+    await mutateForumData(env, config, (current) => {
+      const post = current.posts.find((item) => item.id === postId)
+      if (!post) fail(404, '帖子不存在或已删除。')
+      const reactions = { ...(post.reactions ?? {}) }
+      if (reaction === null) {
+        delete reactions[String(userId)]
+      } else {
+        reactions[String(userId)] = reaction
+      }
+      updatedPost = { ...post, reactions }
+      return {
+        ...current,
+        posts: current.posts.map((item) => item.id === postId ? updatedPost ?? item : item),
+      }
+    })
+    if (!updatedPost) fail(500, '无法更新投票。')
+    return json({ post: forumPostResponse(updatedPost, userId) })
   }
   const forumReplyMatch = path.match(/^\/api\/forum\/posts\/([^/]+)\/replies$/)
   if (forumReplyMatch && method === 'POST') {
@@ -1055,6 +1135,24 @@ async function api(request: Request, env: Env): Promise<Response> {
     }))
     return json({ ok: true })
   }
+  const adminForumPinMatch = path.match(/^\/api\/admin\/forum\/posts\/([^/]+)\/pin$/)
+  if (adminForumPinMatch && method === 'PATCH') {
+    if (account.user.role !== 'admin') fail(403, '只有管理员可以置顶帖子。')
+    const config = (await loadForumConfig(env)).value
+    if (!config.enabled) fail(404, '实验性论坛尚未开启。')
+    const body = await request.json() as { pinned?: boolean }
+    if (typeof body.pinned !== 'boolean') fail(400, '请指定帖子置顶状态。')
+    const postId = decodeURIComponent(adminForumPinMatch[1])
+    let updatedPost: ForumPost | undefined
+    await mutateForumData(env, config, (current) => {
+      const post = current.posts.find((item) => item.id === postId)
+      if (!post) fail(404, '帖子不存在或已删除。')
+      updatedPost = { ...post, isPinned: body.pinned }
+      return { ...current, posts: current.posts.map((item) => item.id === postId ? updatedPost ?? item : item) }
+    })
+    if (!updatedPost) fail(500, '无法更新帖子置顶状态。')
+    return json({ post: forumPostResponse(updatedPost, userId) })
+  }
   const adminForumPostMatch = path.match(/^\/api\/admin\/forum\/posts\/([^/]+)$/)
   if (adminForumPostMatch && method === 'DELETE') {
     if (account.user.role !== 'admin') fail(403, '只有管理员可以删除帖子。')
@@ -1065,7 +1163,7 @@ async function api(request: Request, env: Env): Promise<Response> {
       posts: current.posts.filter((post) => post.id !== postId),
       reports: current.reports.filter((report) => report.postId !== postId),
     }))
-    return json({ posts: data.posts, reports: data.reports })
+    return json({ posts: data.posts.map((post) => forumPostResponse(post, userId)), reports: data.reports })
   }
   const adminForumReportMatch = path.match(/^\/api\/admin\/forum\/reports\/([^/]+)$/)
   if (adminForumReportMatch && method === 'DELETE') {

@@ -73,7 +73,21 @@ export interface ForumPost {
   title: string
   content: string
   createdAt: string
+  isPinned: boolean
+  likeCount: number
+  dislikeCount: number
+  myReaction: ForumReaction | null
   replies: ForumReply[]
+}
+
+export type ForumReaction = 'like' | 'dislike'
+
+export interface ForumMember {
+  id: number
+  login: string
+  name: string | null
+  avatarUrl: string
+  role: UserRole
 }
 
 export interface ForumReply {
@@ -257,6 +271,10 @@ export function getForum(): Promise<ForumSnapshot> {
   return request('/api/forum')
 }
 
+export function getForumMembers(): Promise<{ members: ForumMember[] }> {
+  return request('/api/forum/members')
+}
+
 export function getForumConfig(): Promise<{ config: ForumConfig }> {
   return request('/api/admin/forum/config')
 }
@@ -279,6 +297,20 @@ export function createForumReply(postId: string, content: string): Promise<{ rep
   return request(`/api/forum/posts/${encodeURIComponent(postId)}/replies`, {
     method: 'POST',
     body: JSON.stringify({ content }),
+  })
+}
+
+export function setForumPostReaction(postId: string, reaction: ForumReaction | null): Promise<{ post: ForumPost }> {
+  return request(`/api/forum/posts/${encodeURIComponent(postId)}/reaction`, {
+    method: 'PUT',
+    body: JSON.stringify({ reaction }),
+  })
+}
+
+export function setForumPostPinned(postId: string, pinned: boolean): Promise<{ post: ForumPost }> {
+  return request(`/api/admin/forum/posts/${encodeURIComponent(postId)}/pin`, {
+    method: 'PATCH',
+    body: JSON.stringify({ pinned }),
   })
 }
 
